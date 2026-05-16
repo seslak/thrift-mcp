@@ -1,0 +1,15 @@
+{
+  "servers": {
+    "thrift": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["${workspaceFolder}/thrift/server.py"],
+      "env": {
+        "THRIFT_STORE": "sqlite",
+        "THRIFT_STATE_DIR": "${workspaceFolder}/state/thrift",
+        "THRIFT_SQLITE_FILE": "${workspaceFolder}/state/thrift/thrift.sqlite",
+        "THRIFT_WORKSPACE_ROOT": "${workspaceFolder}"
+      }
+    }
+  }
+}

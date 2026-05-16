@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Builds
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Local Thrift state / telemetry
+state/
+thrift.sqlite
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+economy.jsonl
+economy.1.jsonl
+economy.archive.jsonl
+exports/
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

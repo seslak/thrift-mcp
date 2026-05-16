@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "thrift": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["thrift/server.py"],
+      "env": {
+        "THRIFT_STORE": "sqlite",
+        "THRIFT_STATE_DIR": "state/thrift",
+        "THRIFT_SQLITE_FILE": "state/thrift/thrift.sqlite",
+        "THRIFT_WORKSPACE_ROOT": "."
+      },
+      "tools": ["thrift"]
+    }
+  }
+}
