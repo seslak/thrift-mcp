@@ -16,6 +16,8 @@ Environment variables:
 - THRIFT_ALLOW_EXTERNAL_ROOTS: set to 1, true, or yes to allow root arguments outside
   THRIFT_WORKSPACE_ROOT. Defaults to disabled.
 - THRIFT_DEFAULT_PROFILE: balanced, claude, gpt, or code. Defaults to balanced.
+- THRIFT_SESSION_ID: optional explicit session stamp for thrift telemetry rows.
+- AGENT_SUITE_SESSION_ID: suite-level session stamp used when THRIFT_SESSION_ID is unset.
 - THRIFT_SESSION_HOURS: sliding window for cost_report(since=session). Defaults to 4.
 - THRIFT_WORKSPACE_TTL_SECONDS: workspace_info cache TTL. Defaults to 30.
 - THRIFT_MAX_FILES_SCANNED: max files scanned by rank_files/workspace_info. Defaults to 5000.
@@ -49,9 +51,10 @@ from salience_loader import load_optional_agent_salience
 
 
 PROTOCOL_VERSION = "2025-06-18"
+SUPPORTED_PROTOCOL_VERSIONS = {"2025-06-18", "2025-03-26", "2024-11-05"}
 SERVER_NAME = "thrift"
 SERVER_TITLE = "Thrift Spend Discipline"
-SERVER_VERSION = "0.6.1"
+SERVER_VERSION = "0.8.2"
 
 PROFILES = {
     "balanced": 3.7,
@@ -62,10 +65,14 @@ PROFILES = {
 ECONOMY_LOG_MAX_BYTES = 25 * 1024 * 1024
 SQLITE_SCHEMA_VERSION = "1"
 SQLITE_BOOTSTRAP_CACHE: set[str] = set()
+_SQLITE_SCHEMA_READY: set[str] = set()
 TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+")
 CAMEL_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|[0-9]+")
 WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 TIMESTAMP_PREFIX_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}T?\d{2}:\d{2}:\d{2}.*?\]\s*")
+TEST_FAIL_RE = re.compile(r"\b(?:FAIL(?:ED|URE)?|ERROR(?:S)?)\b")
+TEST_PASS_RE = re.compile(r"\b(?:PASS(?:ED)?|OK|XPASS)\b")
+TEST_SUMMARY_RE = re.compile(r"^(?:=+ .* =+|-+ .* -+|\d+ (?:passed|failed|errors?).*)$")
 
 RANK_EXTENSIONS = {
     ".py",
@@ -204,10 +211,13 @@ SCALE_HINTS = {
 
 _SHOULD_EXIT = False
 _WORKSPACE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-_FILE_WINDOW_COUNTS: dict[str, int] = {}
+_FILE_WINDOW_COUNTS: dict[str, tuple[int, float]] = {}
 _FILE_WINDOW_HISTORY: list[dict[str, Any]] = []
 _FILE_WINDOW_HISTORY_LIMIT = 2000
 _FILE_WINDOW_REPEAT_THRESHOLD = 5
+_FILE_WINDOW_COUNT_LIMIT = 5000
+_AUTO_SESSION_ID = "sess_" + uuid.uuid4().hex[:12]
+_GITIGNORE_CACHE: dict[str, tuple[tuple[float, int], "GitignoreMatcher"]] = {}
 DEFAULT_LINE_WARNING = "line or symbol was not provided; defaulted to line 1"
 REPEATED_FILE_WINDOW_WARNING = (
     "Repeated file_window calls for this file; consider rank_files, workspace_info, "
@@ -255,6 +265,21 @@ CORE_TOOL_NAMES = (
     "compress_log",
     "count_tokens",
 )
+
+DEFINITION_TEMPLATES: dict[str, list[str]] = {
+    ".py": [r"^\s*(?:async\s+)?def\s+{s}\s*\(", r"^\s*class\s+{s}\b"],
+    ".js": [r"^\s*(?:export\s+)?(?:async\s+)?function\s*\*?\s*{s}\s*\(", r"^\s*(?:export\s+)?(?:const|let|var)\s+{s}\s*=", r"^\s*class\s+{s}\b"],
+    ".jsx": [r"^\s*(?:export\s+)?(?:async\s+)?function\s*\*?\s*{s}\s*\(", r"^\s*(?:export\s+)?(?:const|let|var)\s+{s}\s*=", r"^\s*class\s+{s}\b"],
+    ".mjs": [r"^\s*(?:export\s+)?(?:async\s+)?function\s*\*?\s*{s}\s*\(", r"^\s*(?:export\s+)?(?:const|let|var)\s+{s}\s*=", r"^\s*class\s+{s}\b"],
+    ".cjs": [r"^\s*(?:export\s+)?(?:async\s+)?function\s*\*?\s*{s}\s*\(", r"^\s*(?:export\s+)?(?:const|let|var)\s+{s}\s*=", r"^\s*class\s+{s}\b"],
+    ".ts": [r"^\s*(?:export\s+)?(?:async\s+)?function\s*\*?\s*{s}\s*\(", r"^\s*(?:export\s+)?(?:const|let|var)\s+{s}\s*=", r"^\s*class\s+{s}\b", r"^\s*(?:export\s+)?interface\s+{s}\b", r"^\s*(?:export\s+)?type\s+{s}\b"],
+    ".tsx": [r"^\s*(?:export\s+)?(?:async\s+)?function\s*\*?\s*{s}\s*\(", r"^\s*(?:export\s+)?(?:const|let|var)\s+{s}\s*=", r"^\s*class\s+{s}\b", r"^\s*(?:export\s+)?interface\s+{s}\b", r"^\s*(?:export\s+)?type\s+{s}\b"],
+    ".go": [r"^\s*func\s+(?:\([^)]*\)\s*)?{s}\s*\(", r"^\s*type\s+{s}\b"],
+    ".rs": [r"^\s*(?:pub\s+)?fn\s+{s}\b", r"^\s*(?:pub\s+)?(?:struct|enum|trait)\s+{s}\b"],
+    ".java": [r"^\s*(?:[\w<>\[\],\s]+\s+)?{s}\s*\(", r"^\s*(?:public\s+|private\s+|internal\s+)?(?:class|interface|record|enum)\s+{s}\b"],
+    ".cs": [r"^\s*(?:[\w<>\[\],\s]+\s+)?{s}\s*\(", r"^\s*(?:public\s+|private\s+|internal\s+)?(?:class|interface|record|enum)\s+{s}\b"],
+    ".kt": [r"^\s*(?:[\w<>\[\],\s]+\s+)?{s}\s*\(", r"^\s*(?:public\s+|private\s+|internal\s+)?(?:class|interface|record|enum)\s+{s}\b"],
+}
 
 
 def thrift_store() -> str:
@@ -307,12 +332,20 @@ def log_archive_enabled() -> bool:
 
 def workspace_ttl_seconds() -> float:
     raw = os.environ.get("THRIFT_WORKSPACE_TTL_SECONDS", "30").strip() or "30"
-    return float(raw)
+    try:
+        value = float(raw)
+    except ValueError:
+        return 30.0
+    return value if value >= 0.0 else 30.0
 
 
 def session_hours() -> float:
     raw = os.environ.get("THRIFT_SESSION_HOURS", "4").strip() or "4"
-    return float(raw)
+    try:
+        value = float(raw)
+    except ValueError:
+        return 4.0
+    return value if value >= 0.0 else 4.0
 
 
 def positive_int_env(name: str, default: int) -> int:
@@ -334,6 +367,23 @@ def max_total_bytes() -> int:
 
 def max_file_bytes() -> int:
     return positive_int_env("THRIFT_MAX_FILE_BYTES", 1024 * 1024)
+
+
+def file_window_decay_seconds() -> float:
+    raw = os.environ.get("THRIFT_FILE_WINDOW_DECAY_SECONDS", "1800").strip() or "1800"
+    try:
+        value = float(raw)
+    except ValueError:
+        return 1800.0
+    return value if value >= 0.0 else 1800.0
+
+
+def respect_gitignore() -> bool:
+    return os.environ.get("THRIFT_RESPECT_GITIGNORE", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def thrift_file_index_enabled() -> bool:
+    return os.environ.get("THRIFT_FILE_INDEX", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
 def mcp_profile() -> str:
@@ -436,8 +486,12 @@ def simple_words(text: str) -> set[str]:
     return {match.group(0).lower() for match in re.finditer(r"[A-Za-z][A-Za-z0-9_-]*", text)}
 
 
-def should_skip_dir(dirname: str) -> bool:
-    return dirname in SKIP_DIRS or dirname.startswith(".")
+def should_skip_dir(dirname: str, include_hidden: bool = False) -> bool:
+    if dirname in SKIP_DIRS or dirname == ".git":
+        return True
+    if include_hidden:
+        return False
+    return dirname.startswith(".")
 
 
 def resolve_root(raw: Any = None) -> Path | str:
@@ -454,6 +508,28 @@ def resolve_root(raw: Any = None) -> Path | str:
         except ValueError:
             return "root escapes workspace root"
     return resolved
+
+
+def resolve_output_path(raw: str) -> Path | str:
+    base = workspace_root().resolve()
+    candidate = Path(str(raw)).expanduser()
+    if not candidate.is_absolute():
+        candidate = base / candidate
+    resolved = candidate.resolve()
+    if not external_roots_allowed():
+        try:
+            resolved.relative_to(base)
+        except ValueError:
+            return "output_path escapes workspace root"
+    return resolved
+
+
+def file_inside_root(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def safe_relative(path: Path, root: Path) -> str:
@@ -474,6 +550,108 @@ def resolve_workspace_file(raw_path: str) -> tuple[Path, Path] | str:
     except ValueError:
         return "path escapes workspace root"
     return root, resolved
+
+
+def _parent_prefixes(rel_path: str) -> list[str]:
+    parts = [part for part in rel_path.split("/") if part]
+    prefixes: list[str] = []
+    for index in range(1, len(parts)):
+        prefixes.append("/".join(parts[:index]))
+    return prefixes
+
+
+def _gitignore_pattern_to_regex(pattern: str) -> str:
+    anchored = pattern.startswith("/")
+    raw = pattern[1:] if anchored else pattern
+    if raw.endswith("/"):
+        raw = raw[:-1]
+    regex_parts: list[str] = []
+    index = 0
+    while index < len(raw):
+        char = raw[index]
+        if char == "*":
+            if index + 1 < len(raw) and raw[index + 1] == "*":
+                index += 2
+                if index < len(raw) and raw[index] == "/":
+                    regex_parts.append("(?:.*/)?")
+                    index += 1
+                else:
+                    regex_parts.append(".*")
+                continue
+            regex_parts.append("[^/]*")
+        elif char == "?":
+            regex_parts.append("[^/]")
+        elif char == "[":
+            close = raw.find("]", index + 1)
+            if close > index + 1:
+                regex_parts.append(raw[index : close + 1])
+                index = close
+            else:
+                regex_parts.append(r"\[")
+        else:
+            regex_parts.append(re.escape(char))
+        index += 1
+    body = "".join(regex_parts)
+    has_slash = "/" in raw
+    if anchored:
+        return "^" + body + "$"
+    if not has_slash:
+        return r"^(?:.*/)?" + body + "$"
+    return r"^(?:.*/)?" + body + "$"
+
+
+class GitignoreMatcher:
+    def __init__(self, root: Path) -> None:
+        self.rules: list[tuple[re.Pattern[str], bool, bool]] = []
+        gitignore = root / ".gitignore"
+        if not gitignore.exists():
+            return
+        try:
+            lines = gitignore.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            return
+        for line in lines:
+            stripped = line.rstrip()
+            if not stripped or stripped.lstrip().startswith("#"):
+                continue
+            negated = stripped.startswith("!")
+            if negated:
+                stripped = stripped[1:]
+            dir_only = stripped.endswith("/")
+            regex = re.compile(_gitignore_pattern_to_regex(stripped))
+            self.rules.append((regex, negated, dir_only))
+
+    def is_ignored(self, rel_path: str, is_dir: bool) -> bool:
+        ignored = False
+        for regex, negated, dir_only in self.rules:
+            matched = False
+            if dir_only and not is_dir:
+                matched = any(regex.fullmatch(prefix) for prefix in _parent_prefixes(rel_path))
+            elif regex.fullmatch(rel_path):
+                matched = True
+            if matched:
+                ignored = not negated
+        return ignored
+
+
+def _gitignore_matcher(root: Path) -> GitignoreMatcher | None:
+    if not respect_gitignore():
+        return None
+    gitignore = root / ".gitignore"
+    if not gitignore.exists():
+        return None
+    try:
+        stat = gitignore.stat()
+        signature = (stat.st_mtime, int(stat.st_size))
+    except OSError:
+        return None
+    key = str(root.resolve())
+    cached = _GITIGNORE_CACHE.get(key)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    matcher = GitignoreMatcher(root)
+    _GITIGNORE_CACHE[key] = (signature, matcher)
+    return matcher
 
 
 def parse_str_list(value: Any) -> list[str]:
@@ -665,6 +843,7 @@ def find_files(args: dict[str, Any]) -> dict[str, Any]:
     regex_mode = parse_bool(args.get("regex"), False)
     case_sensitive = parse_bool(args.get("case_sensitive"), False)
     include_dirs = parse_bool(args.get("include_dirs"), False)
+    include_hidden = parse_bool(args.get("include_hidden"), False)
     max_results = parse_positive_int(args.get("max_results"), 50, minimum=1, maximum=1000)
 
     compiled: re.Pattern[str] | None = None
@@ -683,11 +862,27 @@ def find_files(args: dict[str, Any]) -> dict[str, Any]:
     warnings: list[str] = []
     limit_reached = False
     scanned_count = 0
+    gitignored_skipped = 0
+    symlink_skipped = 0
+    matcher = _gitignore_matcher(root)
 
     if root.exists():
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(name for name in dirnames if not should_skip_dir(name))
             current = Path(dirpath)
+            kept_dirs: list[str] = []
+            for dirname in sorted(dirnames):
+                if should_skip_dir(dirname, include_hidden=include_hidden):
+                    continue
+                candidate_path = current / dirname
+                rel_dir = safe_relative(candidate_path, root)
+                if matcher is not None and matcher.is_ignored(rel_dir, True):
+                    gitignored_skipped += 1
+                    continue
+                if not file_inside_root(candidate_path, root):
+                    symlink_skipped += 1
+                    continue
+                kept_dirs.append(dirname)
+            dirnames[:] = kept_dirs
             if include_dirs:
                 for dirname in list(dirnames):
                     candidate = safe_relative(current / dirname, root)
@@ -714,9 +909,16 @@ def find_files(args: dict[str, Any]) -> dict[str, Any]:
                     break
 
             for filename in sorted(filenames):
-                if filename.startswith("."):
+                if filename.startswith(".") and not include_hidden:
                     continue
-                candidate = safe_relative(current / filename, root)
+                path = current / filename
+                candidate = safe_relative(path, root)
+                if matcher is not None and matcher.is_ignored(candidate, False):
+                    gitignored_skipped += 1
+                    continue
+                if not file_inside_root(path, root):
+                    symlink_skipped += 1
+                    continue
                 scanned_count += 1
                 if regex_mode:
                     assert compiled is not None
@@ -738,6 +940,10 @@ def find_files(args: dict[str, Any]) -> dict[str, Any]:
                         break
             if limit_reached:
                 break
+    if gitignored_skipped and matcher is not None:
+        warnings.append(f"gitignored entries skipped: {gitignored_skipped}")
+    if symlink_skipped:
+        warnings.append(f"skipped symlink escapes: {symlink_skipped}")
 
     matches.sort()
     structured = {
@@ -774,6 +980,7 @@ def grep_text(args: dict[str, Any]) -> dict[str, Any]:
     exclude_globs = parse_str_list(args.get("exclude_globs"))
     case_sensitive = parse_bool(args.get("case_sensitive"), False)
     regex_mode = parse_bool(args.get("regex"), False)
+    include_hidden = parse_bool(args.get("include_hidden"), False)
     max_files = parse_positive_int(args.get("max_files"), max_files_scanned(), minimum=1, maximum=100000)
     max_matches = parse_positive_int(args.get("max_matches"), 50, minimum=1, maximum=5000)
     context_lines = parse_positive_int(args.get("context_lines"), 0, minimum=0, maximum=5)
@@ -799,21 +1006,44 @@ def grep_text(args: dict[str, Any]) -> dict[str, Any]:
     binary_skipped = 0
     oversized_skipped = 0
     filtered_skipped = 0
+    symlink_skipped = 0
+    gitignored_skipped = 0
+    matcher = _gitignore_matcher(root)
 
     if root.exists():
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(name for name in dirnames if not should_skip_dir(name))
             current = Path(dirpath)
+            kept_dirs: list[str] = []
+            for dirname in sorted(dirnames):
+                if should_skip_dir(dirname, include_hidden=include_hidden):
+                    continue
+                candidate_path = current / dirname
+                rel_dir = safe_relative(candidate_path, root)
+                if matcher is not None and matcher.is_ignored(rel_dir, True):
+                    gitignored_skipped += 1
+                    continue
+                if not file_inside_root(candidate_path, root):
+                    symlink_skipped += 1
+                    continue
+                kept_dirs.append(dirname)
+            dirnames[:] = kept_dirs
             for filename in sorted(filenames):
-                if filename.startswith("."):
+                if filename.startswith(".") and not include_hidden:
                     continue
                 path = current / filename
                 rel = safe_relative(path, root)
+                if matcher is not None and matcher.is_ignored(rel, False):
+                    gitignored_skipped += 1
+                    continue
                 if include_globs and not path_matches_globs(rel, include_globs):
                     filtered_skipped += 1
                     continue
                 if exclude_globs and path_matches_globs(rel, exclude_globs):
                     filtered_skipped += 1
+                    continue
+                if not file_inside_root(path, root):
+                    files_skipped += 1
+                    symlink_skipped += 1
                     continue
                 if files_scanned >= max_files:
                     limit_reached = True
@@ -840,8 +1070,9 @@ def grep_text(args: dict[str, Any]) -> dict[str, Any]:
                     continue
                 files_scanned += 1
                 for idx, line in enumerate(lines, start=1):
+                    search_line = line[:20000] if regex_mode else line
                     column = line_match_position(
-                        line,
+                        search_line,
                         query,
                         regex_mode=regex_mode,
                         case_sensitive=case_sensitive,
@@ -849,6 +1080,7 @@ def grep_text(args: dict[str, Any]) -> dict[str, Any]:
                     )
                     if column is None:
                         continue
+                    line_was_truncated = len(line) > 20000
                     before: list[str] = []
                     after: list[str] = []
                     if context_lines > 0:
@@ -861,9 +1093,10 @@ def grep_text(args: dict[str, Any]) -> dict[str, Any]:
                             "file": rel,
                             "line": idx,
                             "column": column,
-                            "text": line,
+                            "text": line[:2000],
                             "before": before,
                             "after": after,
+                            "text_truncated": line_was_truncated,
                         }
                     )
                     if len(matches) >= max_matches:
@@ -881,6 +1114,10 @@ def grep_text(args: dict[str, Any]) -> dict[str, Any]:
         warnings.append(f"skipped binary files: {binary_skipped}")
     if filtered_skipped:
         warnings.append(f"filtered by include/exclude globs: {filtered_skipped}")
+    if symlink_skipped:
+        warnings.append(f"skipped symlink escapes: {symlink_skipped}")
+    if gitignored_skipped and matcher is not None:
+        warnings.append(f"gitignored entries skipped: {gitignored_skipped}")
 
     matches.sort(key=lambda item: (str(item["file"]), int(item["line"])))
     profile = resolve_profile(None)
@@ -913,24 +1150,50 @@ def grep_text(args: dict[str, Any]) -> dict[str, Any]:
     return text_result("\n".join(lines), structured)
 
 
-def iter_workspace_files(root: Path, extensions: set[str] | None = None) -> tuple[list[Path], dict[str, Any]]:
+def iter_workspace_files(root: Path, extensions: set[str] | None = None, *, include_hidden: bool = False) -> tuple[list[Path], dict[str, Any]]:
     files: list[Path] = []
     warnings: list[str] = []
     skipped_files = 0
     scanned_bytes = 0
+    oversized_skipped = 0
+    symlink_skipped = 0
+    gitignored_skipped = 0
     max_files = max_files_scanned()
     max_total = max_total_bytes()
     max_single = max_file_bytes()
+    matcher = _gitignore_matcher(root)
     if not root.exists():
         return files, {"warnings": warnings, "skipped_files": skipped_files, "scanned_bytes": scanned_bytes}
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(name for name in dirnames if not should_skip_dir(name))
         current = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            if should_skip_dir(dirname, include_hidden=include_hidden):
+                continue
+            candidate_path = current / dirname
+            rel_dir = safe_relative(candidate_path, root)
+            if matcher is not None and matcher.is_ignored(rel_dir, True):
+                gitignored_skipped += 1
+                continue
+            if not file_inside_root(candidate_path, root):
+                skipped_files += 1
+                symlink_skipped += 1
+                continue
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
         for filename in sorted(filenames):
-            if filename.startswith("."):
+            if filename.startswith(".") and not include_hidden:
                 continue
             path = current / filename
+            rel = safe_relative(path, root)
+            if matcher is not None and matcher.is_ignored(rel, False):
+                gitignored_skipped += 1
+                continue
             if extensions is not None and path.suffix.lower() not in extensions:
+                continue
+            if not file_inside_root(path, root):
+                skipped_files += 1
+                symlink_skipped += 1
                 continue
             if len(files) >= max_files:
                 warnings.append(f"max files scanned reached ({max_files})")
@@ -946,7 +1209,7 @@ def iter_workspace_files(root: Path, extensions: set[str] | None = None) -> tupl
                 continue
             if size > max_single:
                 skipped_files += 1
-                warnings.append(f"skipped {path.name}: file exceeds THRIFT_MAX_FILE_BYTES")
+                oversized_skipped += 1
                 continue
             if scanned_bytes + size > max_total:
                 skipped_files += 1
@@ -958,6 +1221,12 @@ def iter_workspace_files(root: Path, extensions: set[str] | None = None) -> tupl
                 }
             scanned_bytes += size
             files.append(path)
+    if oversized_skipped:
+        warnings.append(f"skipped oversized files: {oversized_skipped}")
+    if symlink_skipped:
+        warnings.append(f"skipped symlink escapes: {symlink_skipped}")
+    if gitignored_skipped and matcher is not None:
+        warnings.append(f"gitignored entries skipped: {gitignored_skipped}")
     return files, {"warnings": warnings, "skipped_files": skipped_files, "scanned_bytes": scanned_bytes}
 
 
@@ -989,6 +1258,10 @@ def thrift_export_summary_md_path() -> Path:
 
 def thrift_export_patterns_md_path() -> Path:
     return thrift_exports_dir() / "waste_patterns.md"
+
+
+def thrift_mnemo_handoff_path() -> Path:
+    return thrift_state_dir() / "mnemo_handoff.jsonl"
 
 
 def _to_json_text(value: Any) -> str:
@@ -1073,7 +1346,12 @@ def _event_from_tool_call(
     event = {
         "ts": now_iso(),
         "run_id": str(args.get("run_id", "") or "").strip(),
-        "session_id": str(args.get("session_id", "") or os.environ.get("THRIFT_SESSION_ID", "")).strip(),
+        "session_id": str(
+            args.get("session_id", "")
+            or os.environ.get("THRIFT_SESSION_ID", "")
+            or os.environ.get("AGENT_SUITE_SESSION_ID", "")
+            or _AUTO_SESSION_ID
+        ).strip(),
         "tool": str(tool).strip(),
         "target": target[:240],
         "path": path_value[:400],
@@ -1123,7 +1401,12 @@ def _legacy_row_to_event(row: dict[str, Any]) -> dict[str, Any]:
         "details_json": _to_json_text(details_dict if details_dict else {"legacy_row": row}),
     }
     event["content_hash"] = str(row.get("content_hash", "")).strip() or _build_event_content_hash(event)
-    event["id"] = str(row.get("id", "")).strip() or "evt_" + uuid.uuid4().hex[:16]
+    event_id = str(row.get("id", "")).strip()
+    if event_id:
+        event["id"] = event_id
+    else:
+        material = "{0}|{1}".format(event["content_hash"], event["ts"]).encode("utf-8")
+        event["id"] = "evt_" + hashlib.sha1(material).hexdigest()[:16]
     return event
 
 
@@ -1133,6 +1416,7 @@ def _sqlite_connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA synchronous=NORMAL")
     return conn
 
@@ -1198,6 +1482,18 @@ def _sqlite_ensure_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS file_index (
+            path TEXT PRIMARY KEY,
+            root TEXT NOT NULL,
+            mtime REAL NOT NULL,
+            size INTEGER NOT NULL,
+            tokens_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
     for statement in (
         "CREATE INDEX IF NOT EXISTS idx_economy_events_ts ON economy_events(ts)",
         "CREATE INDEX IF NOT EXISTS idx_economy_events_run_id ON economy_events(run_id)",
@@ -1208,6 +1504,7 @@ def _sqlite_ensure_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_economy_events_est_tokens ON economy_events(est_tokens)",
         "CREATE INDEX IF NOT EXISTS idx_economy_events_success ON economy_events(success)",
         "CREATE INDEX IF NOT EXISTS idx_economy_events_content_hash ON economy_events(content_hash)",
+        "CREATE INDEX IF NOT EXISTS idx_file_index_root ON file_index(root)",
     ):
         conn.execute(statement)
     _sqlite_set_meta(conn, "schema_version", SQLITE_SCHEMA_VERSION)
@@ -1230,6 +1527,14 @@ def _sqlite_insert_event(conn: sqlite3.Connection, event: dict[str, Any]) -> Non
         """,
         event,
     )
+
+
+def _sqlite_ensure_schema_once(conn: sqlite3.Connection) -> None:
+    key = str(thrift_sqlite_path().resolve())
+    if key in _SQLITE_SCHEMA_READY:
+        return
+    _sqlite_ensure_schema(conn)
+    _SQLITE_SCHEMA_READY.add(key)
 
 
 def _sqlite_event_count(conn: sqlite3.Connection) -> int:
@@ -1286,26 +1591,30 @@ def _rotate_economy_log(path: Path) -> None:
         pass
 
 
-def append_economy_log(tool: str, args: dict[str, Any], est_tokens: int, details: dict[str, Any] | None = None) -> None:
+def append_economy_log(tool: str, args: dict[str, Any], est_tokens: int, details: dict[str, Any] | None = None) -> dict[str, Any] | None:
     event = _event_from_tool_call(tool, args, est_tokens, details)
     backend = thrift_store()
     if backend == "sqlite":
+        persisted = False
         try:
             with _sqlite_session() as conn:
-                _sqlite_ensure_schema(conn)
+                _sqlite_ensure_schema_once(conn)
                 _sqlite_import_legacy_jsonl_if_needed(conn)
                 _sqlite_insert_event(conn, event)
+                persisted = True
         except Exception:
             # Logging failures must not break tool responses.
+            _SQLITE_SCHEMA_READY.discard(str(thrift_sqlite_path().resolve()))
             pass
         if not thrift_jsonl_mirror_enabled():
-            return
+            return event if persisted else None
     if not log_calls_enabled():
-        return
+        return None
     try:
         _append_economy_jsonl_row(event)
     except Exception:
         pass
+    return event
 
 
 def _append_economy_jsonl_row(event: dict[str, Any]) -> None:
@@ -1389,7 +1698,7 @@ def read_economy_rows(include_archive: bool = False) -> list[dict[str, Any]]:
     if thrift_store() == "sqlite":
         try:
             with _sqlite_session() as conn:
-                _sqlite_ensure_schema(conn)
+                _sqlite_ensure_schema_once(conn)
                 _sqlite_import_legacy_jsonl_if_needed(conn)
                 rows = conn.execute(
                     "SELECT * FROM economy_events ORDER BY ts ASC, id ASC"
@@ -1398,6 +1707,50 @@ def read_economy_rows(include_archive: bool = False) -> list[dict[str, Any]]:
         except Exception:
             return []
     return read_economy_rows_jsonl(include_archive=include_archive)
+
+
+def read_economy_rows_sql(
+    *,
+    since_ts: str | None = None,
+    tool: str | None = None,
+    path_or_target: str | None = None,
+    run_id: str | None = None,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    if thrift_store() != "sqlite":
+        return []
+    where: list[str] = []
+    params: list[Any] = []
+    if since_ts:
+        # Stored ts uses fixed UTC ISO "YYYY-MM-DDTHH:MM:SSZ", so lexical compare is time-order correct.
+        where.append("ts >= ?")
+        params.append(since_ts)
+    if tool:
+        where.append("tool = ?")
+        params.append(tool)
+    if path_or_target:
+        where.append("(path = ? OR target = ?)")
+        params.extend([path_or_target, path_or_target])
+    if run_id:
+        where.append("run_id = ?")
+        params.append(run_id)
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+    sql = "SELECT * FROM economy_events" + where_sql + " ORDER BY ts ASC, id ASC"
+    if limit is not None:
+        sql = (
+            "SELECT * FROM (SELECT * FROM economy_events"
+            + where_sql
+            + " ORDER BY ts DESC, id DESC LIMIT ?) ORDER BY ts ASC, id ASC"
+        )
+        params = params + [limit]
+    try:
+        with _sqlite_session() as conn:
+            _sqlite_ensure_schema_once(conn)
+            _sqlite_import_legacy_jsonl_if_needed(conn)
+            rows = conn.execute(sql, params).fetchall()
+        return [_sqlite_event_row_to_dict(row) for row in rows]
+    except Exception:
+        return []
 
 
 def record_file_window_history(target: str) -> None:
@@ -1543,6 +1896,122 @@ def count_tokens(args: dict[str, Any]) -> dict[str, Any]:
     return text_result("\n".join(lines), structured)
 
 
+def _read_rank_content_tokens(path: Path) -> set[str]:
+    content_lines: list[str] = []
+    with path.open("r", encoding="utf-8", errors="ignore") as handle:
+        for index, line in enumerate(handle):
+            if index >= 500:
+                break
+            content_lines.append(line)
+    return tokenize("".join(content_lines))
+
+
+def _rank_files_core(task_tokens: set[str], root: Path, profile: str, top_k: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    now = time.time()
+    ranked: list[dict[str, Any]] = []
+    total_indexed = 0
+    files, scan_info = iter_workspace_files(root, RANK_EXTENSIONS)
+    index_hits = 0
+    index_misses = 0
+    index_enabled = thrift_file_index_enabled() and thrift_store() == "sqlite"
+    root_key = str(root.resolve())
+    indexed_rows: dict[str, sqlite3.Row] = {}
+    queued_upserts: list[tuple[str, str, float, int, str, str]] = []
+    seen_paths: list[str] = []
+    if index_enabled:
+        try:
+            with _sqlite_session() as conn:
+                _sqlite_ensure_schema_once(conn)
+                rows = conn.execute("SELECT * FROM file_index WHERE root = ?", (root_key,)).fetchall()
+            indexed_rows = {str(row["path"]): row for row in rows}
+        except Exception:
+            index_enabled = False
+            indexed_rows = {}
+    for path in files:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        total_indexed += 1
+        rel = safe_relative(path, root)
+        seen_paths.append(rel)
+        path_score = len(task_tokens & tokenize(rel))
+        content_tokens: set[str] = set()
+        if stat.st_size <= 500 * 1024:
+            row = indexed_rows.get(rel) if index_enabled else None
+            if row is not None and float(row["mtime"]) == float(stat.st_mtime) and int(row["size"]) == int(stat.st_size):
+                try:
+                    tokens = json.loads(str(row["tokens_json"]))
+                    if isinstance(tokens, list):
+                        content_tokens = set(str(item) for item in tokens)
+                        index_hits += 1
+                except Exception:
+                    content_tokens = set()
+            if not content_tokens:
+                try:
+                    content_tokens = _read_rank_content_tokens(path)
+                    index_misses += 1 if index_enabled else 0
+                    if index_enabled:
+                        queued_upserts.append(
+                            (
+                                rel,
+                                root_key,
+                                float(stat.st_mtime),
+                                int(stat.st_size),
+                                _to_json_text(sorted(content_tokens)[:300]),
+                                now_iso(),
+                            )
+                        )
+                except OSError:
+                    content_tokens = set()
+        content_score = len(task_tokens & content_tokens)
+        age_days = max(0.0, (now - stat.st_mtime) / 86400)
+        mtime_score = 0.5 * math.exp(-age_days / 30)
+        score = 2.0 * path_score + content_score + mtime_score
+        if score < 0.5:
+            continue
+        ranked.append(
+            {
+                "path": rel,
+                "score": round(score, 3),
+                "est_tokens": estimate_bytes(stat.st_size, profile),
+                "size_bytes": stat.st_size,
+                "mtime": datetime.fromtimestamp(stat.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "_mtime": stat.st_mtime,
+            }
+        )
+    if index_enabled and queued_upserts:
+        try:
+            with _sqlite_session() as conn:
+                _sqlite_ensure_schema_once(conn)
+                conn.executemany(
+                    """
+                    INSERT INTO file_index(path, root, mtime, size, tokens_json, updated_at)
+                    VALUES(?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET
+                        root=excluded.root,
+                        mtime=excluded.mtime,
+                        size=excluded.size,
+                        tokens_json=excluded.tokens_json,
+                        updated_at=excluded.updated_at
+                    """,
+                    queued_upserts,
+                )
+                if not any("max files" in warning or "max total bytes" in warning for warning in scan_info.get("warnings", [])):
+                    placeholders = ",".join("?" for _ in seen_paths) or "''"
+                    conn.execute(
+                        f"DELETE FROM file_index WHERE root = ? AND path NOT IN ({placeholders})",
+                        [root_key] + seen_paths,
+                    )
+        except Exception:
+            pass
+    ranked.sort(key=lambda item: (float(item["score"]), float(item["_mtime"])), reverse=True)
+    returned = ranked[:top_k]
+    scan_info["total_indexed"] = total_indexed
+    scan_info["index"] = {"hits": index_hits, "misses": index_misses, "enabled": index_enabled}
+    return returned, scan_info
+
+
 def rank_files(args: dict[str, Any]) -> dict[str, Any]:
     task = str(args.get("task", "")).strip()
     if not task:
@@ -1561,52 +2030,10 @@ def rank_files(args: dict[str, Any]) -> dict[str, Any]:
             return tool_error("budget_tokens must be an integer")
         budget_tokens = max(1, min(budget_tokens, 1_000_000))
     top_k = parse_positive_int(args.get("top_k"), 20, minimum=1, maximum=100)
-    task_tokens = tokenize(task)
-    now = time.time()
-
-    ranked: list[dict[str, Any]] = []
-    total_indexed = 0
-    files, scan_info = iter_workspace_files(root, RANK_EXTENSIONS)
-    for path in files:
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        total_indexed += 1
-        rel = safe_relative(path, root)
-        path_score = len(task_tokens & tokenize(rel))
-        content_score = 0
-        if stat.st_size <= 500 * 1024:
-            try:
-                content_lines: list[str] = []
-                with path.open("r", encoding="utf-8", errors="ignore") as f:
-                    for index, line in enumerate(f):
-                        if index >= 500:
-                            break
-                        content_lines.append(line)
-                content_score = len(task_tokens & tokenize("".join(content_lines)))
-            except OSError:
-                content_score = 0
-        age_days = max(0.0, (now - stat.st_mtime) / 86400)
-        mtime_score = 0.5 * math.exp(-age_days / 30)
-        score = 2.0 * path_score + content_score + mtime_score
-        if score < 0.5:
-            continue
-        mtime = datetime.fromtimestamp(stat.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        ranked.append(
-            {
-                "path": rel,
-                "score": round(score, 3),
-                "est_tokens": estimate_bytes(stat.st_size, profile),
-                "size_bytes": stat.st_size,
-                "mtime": mtime,
-                "_mtime": stat.st_mtime,
-            }
-        )
-    ranked.sort(key=lambda item: (float(item["score"]), float(item["_mtime"])), reverse=True)
+    ranked, scan_info = _rank_files_core(tokenize(task), root, profile, top_k)
     cumulative = 0
     returned: list[dict[str, Any]] = []
-    for item in ranked[:top_k]:
+    for item in ranked:
         cumulative += int(item["est_tokens"])
         row = {key: value for key, value in item.items() if key != "_mtime"}
         row["cumulative_tokens"] = cumulative
@@ -1615,36 +2042,191 @@ def rank_files(args: dict[str, Any]) -> dict[str, Any]:
         returned.append(row)
     structured: dict[str, Any] = {
         "ranked": returned,
-        "total_indexed": total_indexed,
+        "total_indexed": scan_info.get("total_indexed", 0),
         "profile": profile,
         "warnings": scan_info.get("warnings", []),
         "skipped_files": scan_info.get("skipped_files", 0),
         "scanned_bytes": scan_info.get("scanned_bytes", 0),
+        "index": scan_info.get("index", {"hits": 0, "misses": 0, "enabled": False}),
     }
     if budget_tokens is not None:
         structured["budget_tokens"] = budget_tokens
-    lines = [f"Ranked files: {len(returned)}", f"Indexed files: {total_indexed}", f"Profile: {profile}"]
+    lines = [f"Ranked files: {len(returned)}", f"Indexed files: {structured['total_indexed']}", f"Profile: {profile}"]
     for item in returned[:10]:
         lines.append(f"- {item['path']} ({item['score']}, {item['est_tokens']} tokens)")
     return text_result("\n".join(lines), structured)
 
 
-def find_symbol_line(path: Path, symbol: str) -> int | None:
-    pattern = re.compile(rf"\b{re.escape(symbol)}\b")
+def plan_context(args: dict[str, Any]) -> dict[str, Any]:
+    task = str(args.get("task", "")).strip()
+    if not task:
+        return tool_error("task is required")
+    if "budget_tokens" not in args:
+        return tool_error("budget_tokens is required")
     try:
-        with path.open("r", encoding="utf-8", errors="ignore") as f:
-            for line_no, line in enumerate(f, start=1):
-                if pattern.search(line):
-                    return line_no
+        budget_tokens = int(args.get("budget_tokens"))
+    except (TypeError, ValueError):
+        return tool_error("budget_tokens must be an integer")
+    budget_tokens = max(100, min(budget_tokens, 1_000_000))
+    top_k = parse_positive_int(args.get("top_k"), 20, minimum=1, maximum=100)
+    profile = resolve_profile(args.get("profile"))
+    resolved_root = resolve_root(args.get("root"))
+    if isinstance(resolved_root, str):
+        return tool_error(resolved_root)
+    root = resolved_root
+    ranked, _scan_info = _rank_files_core(tokenize(task), root, profile, top_k)
+    plan: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    cumulative = 0
+    remaining = budget_tokens
+    for item in ranked:
+        est_tokens = int(item["est_tokens"])
+        read = {"mode": "full", "start_line": 1}
+        charge = est_tokens
+        if est_tokens > min(2000, remaining):
+            charge = min(2000, est_tokens)
+            read = {"mode": "window", "suggestion": "grep_text or file_window targeted at the task terms", "est_tokens": charge}
+        if charge <= remaining:
+            cumulative += charge
+            remaining -= charge
+            plan.append(
+                {
+                    "path": item["path"],
+                    "score": item["score"],
+                    "read": read,
+                    "est_tokens": est_tokens,
+                    "cumulative_tokens": cumulative,
+                }
+            )
+        else:
+            deferred.append({"path": item["path"], "score": item["score"], "est_tokens": est_tokens})
+    recommendations: list[str] = []
+    if deferred:
+        recommendations.append("Some files were deferred. Narrow the task or raise budget_tokens.")
+    if not plan:
+        recommendations.append("No plan could fit the budget. Try workspace_info or broader task terms first.")
+    structured = {
+        "task": task,
+        "budget_tokens": budget_tokens,
+        "profile": profile,
+        "plan": plan,
+        "deferred": deferred,
+        "total_planned_tokens": cumulative,
+        "budget_remaining": remaining,
+        "recommendations": recommendations,
+    }
+    lines = [f"{index}. {entry['path']} - {entry['read']['mode']} - {entry['est_tokens']} tokens" for index, entry in enumerate(plan, start=1)]
+    lines.append(f"Total planned tokens: {cumulative}")
+    lines.append(f"Budget remaining: {remaining}")
+    return text_result("\n".join(lines), structured)
+
+
+def _merge_keep_pattern_lines(
+    original_lines: list[str],
+    compressed_lines: list[str],
+    keep_patterns: list[re.Pattern[str]],
+) -> list[str]:
+    if not keep_patterns:
+        return compressed_lines
+    kept_indices: set[int] = set()
+    scan = 0
+    for kept_line in compressed_lines:
+        for index in range(scan, len(original_lines)):
+            if original_lines[index] == kept_line:
+                kept_indices.add(index)
+                scan = index + 1
+                break
+    for index, line in enumerate(original_lines):
+        if any(pattern.search(line) for pattern in keep_patterns):
+            kept_indices.add(index)
+    return [original_lines[index] for index in sorted(kept_indices)]
+
+
+def _read_text_lines(path: Path) -> list[str]:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").splitlines()
     except OSError:
-        return None
-    return None
+        return []
+
+
+def find_symbol_line(path: Path, symbol: str) -> tuple[int | None, str | None]:
+    lines = _read_text_lines(path)
+    if not lines:
+        return None, None
+    suffix = path.suffix.lower()
+    templates = DEFINITION_TEMPLATES.get(suffix, [])
+    for template in templates:
+        pattern = re.compile(template.format(s=re.escape(symbol)))
+        for line_no, line in enumerate(lines, start=1):
+            if pattern.search(line):
+                return line_no, "definition"
+    pattern = re.compile(rf"\b{re.escape(symbol)}\b")
+    for line_no, line in enumerate(lines, start=1):
+        if pattern.search(line):
+            return line_no, "word"
+    return None, None
+
+
+def _python_symbol_span(lines: list[str], line_no: int) -> tuple[int, int]:
+    start = line_no
+    def_line = lines[line_no - 1]
+    def_indent = len(def_line) - len(def_line.lstrip())
+    scan = line_no - 2
+    while scan >= 0 and lines[scan].lstrip().startswith("@"):
+        start = scan + 1
+        scan -= 1
+    end = line_no
+    for index in range(line_no, len(lines)):
+        line = lines[index]
+        stripped = line.strip()
+        if not stripped:
+            end = index + 1
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent <= def_indent:
+            break
+        end = index + 1
+    while end > line_no and not lines[end - 1].strip():
+        end -= 1
+    return start, max(start, end)
+
+
+def _brace_symbol_span(lines: list[str], line_no: int) -> tuple[int, int]:
+    start = line_no
+    depth = 0
+    seen_open = False
+    end = line_no
+    for index in range(line_no - 1, len(lines)):
+        line = lines[index]
+        for char in line:
+            if char == "{":
+                depth += 1
+                seen_open = True
+            elif char == "}":
+                depth = max(0, depth - 1)
+        end = index + 1
+        if seen_open and depth == 0:
+            return start, end
+    return start, end
+
+
+def _symbol_span(path: Path, lines: list[str], line_no: int) -> tuple[int, int]:
+    if path.suffix.lower() == ".py":
+        return _python_symbol_span(lines, line_no)
+    return _brace_symbol_span(lines, line_no)
 
 
 def record_file_window_call(path: Path, target: str) -> int:
     key = str(path.resolve())
-    count = _FILE_WINDOW_COUNTS.get(key, 0) + 1
-    _FILE_WINDOW_COUNTS[key] = count
+    now = time.monotonic()
+    previous_count, previous_ts = _FILE_WINDOW_COUNTS.get(key, (0, 0.0))
+    if now - previous_ts > file_window_decay_seconds():
+        previous_count = 0
+    count = previous_count + 1
+    _FILE_WINDOW_COUNTS[key] = (count, now)
+    if len(_FILE_WINDOW_COUNTS) > _FILE_WINDOW_COUNT_LIMIT:
+        oldest_key = min(_FILE_WINDOW_COUNTS.items(), key=lambda item: item[1][1])[0]
+        _FILE_WINDOW_COUNTS.pop(oldest_key, None)
     record_file_window_history(target)
     return count
 
@@ -1663,58 +2245,77 @@ def file_window(args: dict[str, Any]) -> dict[str, Any]:
     except OSError as exc:
         return tool_error(str(exc))
 
+    warnings: list[str] = []
+    has_line = "line" in args and args.get("line") is not None
+    has_symbol = "symbol" in args and args.get("symbol") is not None
+    has_start_line = "start_line" in args and args.get("start_line") is not None
+    has_end_line = "end_line" in args and args.get("end_line") is not None
+    has_num_lines = "num_lines" in args and args.get("num_lines") is not None
+    whole_symbol = parse_bool(args.get("whole_symbol"), False)
+
     try:
         lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
     except OSError as exc:
         return tool_error(str(exc))
-
-    warnings: list[str] = []
     total = len(lines)
-    radius = parse_positive_int(args.get("radius"), 20, minimum=1, maximum=200)
 
-    has_range = (
-        ("start_line" in args and args.get("start_line") is not None)
-        or ("end_line" in args and args.get("end_line") is not None)
-        or ("num_lines" in args and args.get("num_lines") is not None)
-    )
-    has_line = "line" in args and args.get("line") is not None
-    has_symbol = "symbol" in args and args.get("symbol") is not None
-
-    if total == 0:
-        target = 1
-        start = 1
-        end = 0
-    elif has_range:
+    explicit_range = has_start_line or has_end_line or has_num_lines
+    symbol_match: str | None = None
+    if explicit_range:
+        if not has_start_line:
+            return tool_error("start_line is required when using end_line or num_lines")
+        requested_start = parse_positive_int(args.get("start_line"), 1, minimum=1, maximum=10_000_000)
+        requested_end = parse_positive_int(args.get("end_line"), requested_start, minimum=1, maximum=10_000_000) if has_end_line else None
         start = parse_positive_int(args.get("start_line"), 1, minimum=1, maximum=10_000_000)
-        start = max(1, min(start, total))
-        if "end_line" in args and args.get("end_line") is not None:
+        if has_end_line:
             end = parse_positive_int(args.get("end_line"), start, minimum=1, maximum=10_000_000)
-        elif "num_lines" in args and args.get("num_lines") is not None:
-            num_lines = parse_positive_int(args.get("num_lines"), 2 * radius + 1, minimum=1, maximum=500)
-            end = start + num_lines - 1
         else:
-            end = start + (2 * radius)
-        end = max(start, min(end, total))
-        target = start
-    elif has_line:
-        target = parse_positive_int(args.get("line"), 1, minimum=1, maximum=10_000_000)
-        target = max(1, min(target, total))
-        start = max(1, target - radius)
-        end = min(total, target + radius)
-    elif has_symbol:
-        target_found = find_symbol_line(path, str(args.get("symbol", "")))
-        if target_found is None:
-            return tool_error("symbol not found in file")
-        target = max(1, min(target_found, total))
-        start = max(1, target - radius)
-        end = min(total, target + radius)
+            num_lines = parse_positive_int(args.get("num_lines"), 40, minimum=1, maximum=400)
+            end = start + num_lines - 1
+            requested_end = end
+        if end < start:
+            return tool_error("end_line must be greater than or equal to start_line")
+        if total == 0:
+            start = end = target = 1
+        else:
+            start = max(1, min(start, total))
+            end = max(start, min(end, total))
+            target = start
+            if requested_start != start or (requested_end is not None and requested_end != end):
+                warnings.append(f"requested range exceeded file bounds; clamped to 1..{total}")
     else:
-        target = 1
-        start = 1
-        end = min(total, 1 + (2 * radius))
-        warnings.append(DEFAULT_LINE_WARNING)
+        if has_line:
+            requested_target = parse_positive_int(args.get("line"), 1, minimum=1, maximum=10_000_000)
+            target = parse_positive_int(args.get("line"), 1, minimum=1, maximum=10_000_000)
+        elif has_symbol:
+            target_found, symbol_match = find_symbol_line(path, str(args.get("symbol", "")))
+            if target_found is None:
+                return tool_error("symbol not found in file")
+            target = target_found
+            requested_target = target_found
+        else:
+            target = 1
+            requested_target = 1
+            warnings.append(DEFAULT_LINE_WARNING)
+            if whole_symbol:
+                warnings.append("whole_symbol ignored without symbol")
 
-    width = len(str(max(end, start, 1)))
+        radius = parse_positive_int(args.get("radius"), 20, minimum=1, maximum=200)
+        if total == 0:
+            target = 1
+        else:
+            target = max(1, min(target, total))
+            if requested_target > total:
+                warnings.append(f"requested range exceeded file bounds; clamped to 1..{total}")
+        if has_symbol and whole_symbol and total > 0:
+            start, end = _symbol_span(path, lines, target)
+            if end - start + 1 > 400:
+                end = start + 399
+                warnings.append("whole_symbol span exceeded 400 lines; capped.")
+        else:
+            start = max(1, target - radius)
+            end = min(total, target + radius)
+    width = len(str(end))
     rendered = []
     for line_no in range(start, end + 1):
         rendered.append(f"{line_no:>{width}}:  {lines[line_no - 1]}")
@@ -1734,6 +2335,8 @@ def file_window(args: dict[str, Any]) -> dict[str, Any]:
         "est_tokens": estimate_tokens(content, profile),
         "warnings": warnings,
     }
+    if symbol_match:
+        structured["symbol_match"] = symbol_match
     if call_count > _FILE_WINDOW_REPEAT_THRESHOLD:
         structured["economy_diagnostics"] = build_file_window_salience_diagnostics(rel_path)
     return text_result(content, structured)
@@ -1742,7 +2345,11 @@ def file_window(args: dict[str, Any]) -> dict[str, Any]:
 def detect_strategy(text: str) -> str:
     if "Traceback (most recent call last)" in text or re.search(r"at .*\(.+:\d+:\d+\)", text) or re.search(r"^\s+at\s+\S+:\d+", text, re.MULTILINE):
         return "stack_trace"
-    if re.search(r"\b(?:FAIL|PASS)\b", text) or "def test_" in text:
+    if re.search(r"^diff --git ", text, re.MULTILINE) or (
+        re.search(r"^--- ", text, re.MULTILINE) and re.search(r"^\+\+\+ ", text, re.MULTILINE) and re.search(r"^@@ ", text, re.MULTILINE)
+    ):
+        return "diff"
+    if TEST_FAIL_RE.search(text) or TEST_PASS_RE.search(text) or "def test_" in text or re.search(r"===.*(?:test session starts|failures|short test summary)", text, re.IGNORECASE):
         return "test_output"
     if re.search(r"\[(?:INFO|WARN|ERROR)\]", text) or re.search(r"^\[\d{4}-\d{2}-\d{2}", text, re.MULTILINE):
         return "build_log"
@@ -1785,19 +2392,21 @@ def compress_test_output(lines: list[str]) -> list[str]:
     keep_block = False
     detail_count = 0
     for line in lines:
-        if re.search(r"\b(?:FAIL|ERROR)\b", line):
+        if TEST_FAIL_RE.search(line):
             out.append(line)
             keep_block = True
             detail_count = 0
-        elif re.search(r"\bPASS\b", line):
-            out.append(line)
-            keep_block = False
-        elif keep_block and (line.startswith(" ") or line.startswith("\t")) and detail_count < 30:
-            out.append(line)
-            detail_count += 1
         elif line.strip().startswith("OK"):
             keep_block = False
-    return out
+        elif TEST_PASS_RE.search(line):
+            out.append(line)
+            keep_block = False
+        elif TEST_SUMMARY_RE.match(line):
+            out.append(line)
+        elif keep_block and (line.startswith(" ") or line.startswith("\t") or line.startswith("E ") or line.startswith("> ")) and detail_count < 30:
+            out.append(line)
+            detail_count += 1
+    return out or lines[:20]
 
 
 def compress_build_log(lines: list[str]) -> list[str]:
@@ -1811,6 +2420,67 @@ def compress_build_log(lines: list[str]) -> list[str]:
         if any(marker in stripped for marker in ("[WARN]", "[ERROR]", "[FATAL]")):
             out.append(stripped)
     return out or [TIMESTAMP_PREFIX_RE.sub("", line) for line in lines[:20]]
+
+
+def _diff_file_path(header_line: str) -> str:
+    parts = header_line.split()
+    return parts[2][2:] if len(parts) >= 3 and parts[2].startswith("a/") else header_line
+
+
+def compress_diff(lines: list[str], target_tokens: int, profile: str) -> tuple[list[str], list[dict[str, Any]]]:
+    kept: list[tuple[int, str]] = []
+    files: list[dict[str, Any]] = []
+    current_path = "<unknown>"
+    current_lines: list[tuple[int, str]] = []
+    additions = 0
+    deletions = 0
+
+    def flush_current() -> None:
+        nonlocal current_lines, additions, deletions, current_path
+        if not current_lines:
+            return
+        content = [line for _index, line in current_lines]
+        if estimate_tokens("\n".join(content), profile) <= target_tokens or not files:
+            kept.extend(current_lines)
+            files.append({"path": current_path, "additions": additions, "deletions": deletions, "kept": True})
+        else:
+            kept.append((current_lines[0][0], f"[diff for {current_path} elided: +{additions}/-{deletions} lines]"))
+            files.append({"path": current_path, "additions": additions, "deletions": deletions, "kept": False})
+        current_lines = []
+        additions = 0
+        deletions = 0
+
+    for index, line in enumerate(lines):
+        if line.startswith("diff --git "):
+            flush_current()
+            current_path = _diff_file_path(line)
+        keep_line = (
+            line.startswith("diff --git ")
+            or line.startswith("index ")
+            or line.startswith("--- ")
+            or line.startswith("+++ ")
+            or line.startswith("@@")
+            or line.startswith("Binary files")
+            or "rename " in line
+            or "copy " in line
+            or "mode " in line
+            or line.startswith("+")
+            or line.startswith("-")
+        )
+        if line.startswith("+") and not line.startswith("+++ "):
+            additions += 1
+        if line.startswith("-") and not line.startswith("--- "):
+            deletions += 1
+        if keep_line:
+            current_lines.append((index, line))
+            if index > 0 and lines[index - 1].startswith(" ") and (not current_lines or current_lines[-1][0] != index - 1):
+                current_lines.append((index - 1, lines[index - 1]))
+            if index + 1 < len(lines) and lines[index + 1].startswith(" "):
+                current_lines.append((index + 1, lines[index + 1]))
+    flush_current()
+    ordered = [line for _idx, line in sorted({item for item in kept}, key=lambda item: item[0])]
+    trimmed = final_trim(ordered, target_tokens, profile)
+    return trimmed, files
 
 
 def compress_generic(lines: list[str]) -> list[str]:
@@ -1845,12 +2515,14 @@ def final_trim(lines: list[str], target_tokens: int, profile: str) -> list[str]:
     right: list[str] = []
     i = 0
     j = len(lines) - 1
+    elided = False
     while i <= j:
         candidate = left + [lines[i], f"[... {max(0, j - i)} lines elided to fit budget ...]"] + right
         if estimate_tokens("\n".join(candidate), profile) > target_tokens:
             break
         left.append(lines[i])
         i += 1
+        elided = True
         if i > j:
             break
         candidate = left + [f"[... {max(0, j - i)} lines elided to fit budget ...]", lines[j]] + right
@@ -1858,17 +2530,33 @@ def final_trim(lines: list[str], target_tokens: int, profile: str) -> list[str]:
             break
         right.insert(0, lines[j])
         j -= 1
+        elided = True
+    if i > j and max(0, j - i + 1) == 0:
+        return left + right
+    if not elided:
+        remaining = max(1, len(lines))
+        return [f"[... {remaining} lines elided to fit budget ...]"] if lines else []
     return left + [f"[... {max(0, j - i + 1)} lines elided to fit budget ...]"] + right
 
 
 def compress_log(args: dict[str, Any]) -> dict[str, Any]:
     text = str(args.get("text", ""))
+    if len(text) > 10 * 1024 * 1024:
+        return tool_structured_error("text exceeds 10MB input cap", "input_too_large")
     target = parse_positive_int(args.get("target_tokens"), 2000, minimum=50, maximum=100000)
     strategy = str(args.get("strategy", "auto")).strip()
     if strategy == "auto":
         strategy = detect_strategy(text)
-    if strategy not in {"stack_trace", "test_output", "build_log", "generic"}:
-        return tool_error("strategy must be one of: auto, stack_trace, test_output, build_log, generic")
+    if strategy not in {"stack_trace", "test_output", "build_log", "generic", "diff"}:
+        return tool_error("strategy must be one of: auto, stack_trace, test_output, build_log, generic, diff")
+    keep_patterns_raw = args.get("keep_patterns")
+    keep_patterns: list[re.Pattern[str]] = []
+    if keep_patterns_raw is not None:
+        raw_patterns = parse_str_list(keep_patterns_raw)[:10]
+        try:
+            keep_patterns = [re.compile(pattern) for pattern in raw_patterns]
+        except re.error as exc:
+            return tool_structured_error("invalid keep_pattern", "invalid_regex", {"detail": str(exc)})
     lines = text.splitlines()
     if strategy == "stack_trace":
         compressed_lines = compress_stack_trace(lines)
@@ -1876,9 +2564,13 @@ def compress_log(args: dict[str, Any]) -> dict[str, Any]:
         compressed_lines = compress_test_output(lines)
     elif strategy == "build_log":
         compressed_lines = compress_build_log(lines)
+    elif strategy == "diff":
+        compressed_lines, diff_files = compress_diff(lines, target, resolve_profile(None))
     else:
         compressed_lines = compress_generic(lines)
     profile = resolve_profile(None)
+    if keep_patterns:
+        compressed_lines = _merge_keep_pattern_lines(lines, compressed_lines, keep_patterns)
     compressed_lines = final_trim(compressed_lines, target, profile)
     compressed = "\n".join(compressed_lines)
     original_tokens = estimate_tokens(text, profile)
@@ -1893,6 +2585,8 @@ def compress_log(args: dict[str, Any]) -> dict[str, Any]:
         "compressed_est_tokens": compressed_tokens,
         "ratio": ratio,
     }
+    if strategy == "diff":
+        structured["files"] = diff_files
     return text_result(compressed, structured)
 
 
@@ -1961,6 +2655,16 @@ def _events_filtered(args: dict[str, Any]) -> list[dict[str, Any]]:
     tool_filter = str(args.get("tool", "")).strip()
     path_filter = str(args.get("path", "")).strip()
     run_id_filter = str(args.get("run_id", "")).strip()
+    limit_raw = args.get("_sql_limit")
+    limit = int(limit_raw) if isinstance(limit_raw, int) else None
+    if thrift_store() == "sqlite":
+        return read_economy_rows_sql(
+            since_ts=start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            tool=tool_filter or None,
+            path_or_target=path_filter or None,
+            run_id=run_id_filter or None,
+            limit=limit,
+        )
     rows = []
     for row in read_economy_rows(include_archive):
         ts = parse_time(row.get("ts"))
@@ -2348,11 +3052,67 @@ def _export_economy_rows(
     if thrift_store() == "sqlite":
         try:
             with _sqlite_session() as conn:
-                _sqlite_ensure_schema(conn)
+                _sqlite_ensure_schema_once(conn)
                 _sqlite_set_meta(conn, "last_export_at", now_iso())
         except Exception:
             pass
     return written
+
+
+def _promote_patterns_to_handoff(patterns: list[dict[str, Any]]) -> dict[str, Any]:
+    path = thrift_mnemo_handoff_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing_hashes: set[str] = set()
+    if path.exists():
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(row, dict):
+                        text_hash = str(row.get("text_hash", "")).strip()
+                        if text_hash:
+                            existing_hashes.add(text_hash)
+        except OSError:
+            pass
+    promoted_count = 0
+    skipped_duplicates = 0
+    with path.open("a", encoding="utf-8") as handle:
+        for pattern in patterns:
+            if not bool(pattern.get("memory_worthy")):
+                continue
+            text = str(pattern.get("suggested_memory_text", "")).strip()
+            if not text:
+                continue
+            text_hash = hashlib.sha1(text.encode("utf-8")).hexdigest()
+            if text_hash in existing_hashes:
+                skipped_duplicates += 1
+                continue
+            handle.write(
+                json.dumps(
+                    {
+                        "ts": now_iso(),
+                        "source": "thrift",
+                        "kind": "economy_pattern",
+                        "pattern_type": str(pattern.get("pattern_type", "")),
+                        "evidence_count": int(pattern.get("evidence_count", 0) or 0),
+                        "text": text,
+                        "text_hash": text_hash,
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
+            existing_hashes.add(text_hash)
+            promoted_count += 1
+    return {
+        "promoted_count": promoted_count,
+        "skipped_duplicates": skipped_duplicates,
+        "handoff_path": str(path),
+    }
 
 
 def prune_economy_events(dry_run: bool = True) -> dict[str, Any]:
@@ -2365,7 +3125,7 @@ def prune_economy_events(dry_run: bool = True) -> dict[str, Any]:
     if retention_days is None and max_events is None:
         return {"backend": "sqlite", "dry_run": dry_run, "prunable_count": 0, "deleted_count": 0, "reason": "no_retention_config"}
     with _sqlite_session() as conn:
-        _sqlite_ensure_schema(conn)
+        _sqlite_ensure_schema_once(conn)
         _sqlite_import_legacy_jsonl_if_needed(conn)
         rows = conn.execute("SELECT id, ts FROM economy_events ORDER BY ts DESC, id DESC").fetchall()
         keep_ids: set[str] = set()
@@ -2398,11 +3158,25 @@ def prune_economy_events(dry_run: bool = True) -> dict[str, Any]:
     }
 
 
+def startup_maintenance() -> None:
+    if thrift_store() != "sqlite":
+        return
+    retention_raw = os.environ.get("THRIFT_RETENTION_DAYS", "").strip()
+    max_events_raw = os.environ.get("THRIFT_MAX_EVENTS", "").strip()
+    if not retention_raw and not max_events_raw:
+        return
+    try:
+        prune_economy_events(dry_run=False)
+    except Exception:
+        pass
+
+
 def cost_report(args: dict[str, Any]) -> dict[str, Any]:
     mode = str(args.get("mode", "summary")).strip().lower() or "summary"
     if mode not in {"summary", "recent", "patterns", "export", "maintenance"}:
         return tool_error("mode must be one of: summary, recent, patterns, export, maintenance")
-    events = _events_filtered(args)
+    recent_limit = parse_positive_int(args.get("recent"), 25, minimum=1, maximum=200)
+    events = _events_filtered({**args, "_sql_limit": recent_limit} if mode == "recent" else args)
     summary = _cost_summary_payload(events)
     patterns = _detect_waste_patterns(events)
 
@@ -2441,7 +3215,6 @@ def cost_report(args: dict[str, Any]) -> dict[str, Any]:
         return text_result("\n".join(lines), summary)
 
     if mode == "recent":
-        recent_limit = parse_positive_int(args.get("recent"), 25, minimum=1, maximum=200)
         selected = list(reversed(events[-recent_limit:]))
         payload_events = [
             {
@@ -2467,26 +3240,39 @@ def cost_report(args: dict[str, Any]) -> dict[str, Any]:
         )
 
     if mode == "patterns":
+        promote = parse_bool(args.get("promote"), False)
+        payload = {
+            "backend": thrift_store(),
+            "mode": "patterns",
+            "patterns": patterns,
+            "pattern_count": len(patterns),
+            "suggested_memory_texts": [
+                str(item.get("suggested_memory_text", ""))
+                for item in patterns
+                if str(item.get("suggested_memory_text", "")).strip()
+            ],
+            "promoted_count": 0,
+            "skipped_duplicates": 0,
+            "handoff_path": str(thrift_mnemo_handoff_path()),
+        }
+        if promote:
+            try:
+                payload.update(_promote_patterns_to_handoff(patterns))
+            except Exception as exc:
+                payload["promote_error"] = str(exc)
         warning_lines = [f"{item['pattern_type']} ({item['severity']}) x{item['evidence_count']}" for item in patterns[:8]]
         text = "No waste patterns detected." if not warning_lines else "Waste patterns:\n" + "\n".join(f"- {line}" for line in warning_lines)
-        return text_result(
-            text,
-            {
-                "backend": thrift_store(),
-                "mode": "patterns",
-                "patterns": patterns,
-                "pattern_count": len(patterns),
-                "suggested_memory_texts": [
-                    str(item.get("suggested_memory_text", ""))
-                    for item in patterns
-                    if str(item.get("suggested_memory_text", "")).strip()
-                ],
-            },
-        )
+        return text_result(text, payload)
 
     if mode == "export":
         format_value = str(args.get("format", "all")).strip().lower() or "all"
-        output_path = str(args.get("output_path", "")).strip() or None
+        output_path = None
+        output_path_raw = str(args.get("output_path", "")).strip()
+        if output_path_raw:
+            resolved_output = resolve_output_path(output_path_raw)
+            if isinstance(resolved_output, str):
+                return tool_structured_error(resolved_output, "output_path_escapes_workspace")
+            output_path = str(resolved_output)
         try:
             written = _export_economy_rows(events, summary, patterns, format_value=format_value, output_path=output_path)
         except ValueError as exc:
@@ -2551,7 +3337,10 @@ def economy_salience_check(args: dict[str, Any]) -> dict[str, Any]:
             root, resolved_path = resolved
             path_filter = safe_relative(resolved_path, root)
 
-    events = read_economy_rows(include_archive=parse_bool(args.get("include_archive"), False))
+    if thrift_store() == "sqlite":
+        events = read_economy_rows_sql(limit=recent)
+    else:
+        events = read_economy_rows(include_archive=parse_bool(args.get("include_archive"), False))
     if path_filter is not None:
         events = [
             event
@@ -2779,6 +3568,9 @@ def tool_log_metadata(name: str, args: dict[str, Any], result: dict[str, Any]) -
         else:
             tokens = 0
         return tokens, details
+    if name == "plan_context":
+        details["target"] = str(args.get("task", ""))[:240]
+        return int(structured_dict.get("total_planned_tokens", 0) or 0), details
     if name == "file_window":
         details["path"] = str(structured_dict.get("path", details["path"]))
         details["target"] = details["path"]
@@ -2843,6 +3635,23 @@ TOOLS = [
         "annotations": {"readOnlyHint": True},
     },
     {
+        "name": "plan_context",
+        "title": "Plan Context Reads",
+        "description": "Build an ordered context-read plan for a task and token budget using existing ranking heuristics.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "Task or problem description to plan context for."},
+                "budget_tokens": {"type": "integer", "description": "Required token budget for the planned reads."},
+                "top_k": {"type": "integer", "description": "Optional maximum number of ranked files to consider."},
+                "root": {"type": "string", "description": "Optional workspace-relative root override."},
+                "profile": {"type": "string", "enum": list(PROFILES)},
+            },
+            "required": ["task", "budget_tokens"],
+        },
+        "annotations": {"readOnlyHint": True},
+    },
+    {
         "name": "find_files",
         "title": "Find Files By Pattern",
         "description": "Find workspace files by path/name pattern with bounded, deterministic results.",
@@ -2855,6 +3664,7 @@ TOOLS = [
                 "case_sensitive": {"type": "boolean", "default": False},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50},
                 "include_dirs": {"type": "boolean", "default": False},
+                "include_hidden": {"type": "boolean", "description": "When true, include hidden files and dot-directories except .git."},
             },
             "required": ["pattern"],
         },
@@ -2880,6 +3690,7 @@ TOOLS = [
                 "max_matches": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 50},
                 "context_lines": {"type": "integer", "minimum": 0, "maximum": 5, "default": 0},
                 "max_file_bytes": {"type": "integer", "minimum": 1, "maximum": 20971520},
+                "include_hidden": {"type": "boolean", "description": "When true, include hidden files and dot-directories except .git."},
             },
             "required": ["query"],
         },
@@ -2889,9 +3700,10 @@ TOOLS = [
         "name": "file_window",
         "title": "Read A Window Of A File",
         "description": (
-            "Read a bounded slice of a file. Provide either `line`, `symbol`, or `start_line`/`end_line`. "
-            "Use `line: 1` to read from the beginning of a file. Prefer one or two "
-            "targeted windows per file; do not reconstruct whole files through repeated windows."
+            "Read a bounded slice of a file. Use either `line`+`radius`, `symbol`+`radius`, "
+            "or explicit `start_line` with `end_line`/`num_lines`. Use `line: 1` or "
+            "`start_line: 1` to read from the beginning. Prefer one or two targeted "
+            "windows per file; do not reconstruct whole files through repeated windows."
         ),
         "inputSchema": {
             "type": "object",
@@ -2899,9 +3711,13 @@ TOOLS = [
                 "path": {"type": "string", "description": "Workspace-relative or workspace-contained file path."},
                 "line": {"type": "integer", "minimum": 1, "description": "Target line number. Use 1 for the start of a file."},
                 "symbol": {"type": "string", "description": "Target symbol name when a line number is not known."},
-                "start_line": {"type": "integer", "description": "First line of an explicit range."},
-                "end_line": {"type": "integer", "description": "Last line of an explicit range."},
-                "num_lines": {"type": "integer", "description": "Number of lines to return when start_line is supplied without end_line."},
+                "start_line": {"type": "integer", "minimum": 1, "description": "First line of an explicit range."},
+                "end_line": {"type": "integer", "minimum": 1, "description": "Last line of an explicit range."},
+                "num_lines": {"type": "integer", "minimum": 1, "maximum": 400, "description": "Number of lines to read when start_line is provided without end_line."},
+                "whole_symbol": {
+                    "type": "boolean",
+                    "description": "With symbol: return the full definition span instead of a radius window.",
+                },
                 "radius": {
                     "type": "integer",
                     "minimum": 1,
@@ -2925,8 +3741,13 @@ TOOLS = [
                 "target_tokens": {"type": "integer", "minimum": 50, "maximum": 100000, "default": 2000},
                 "strategy": {
                     "type": "string",
-                    "enum": ["auto", "stack_trace", "test_output", "build_log", "generic"],
+                    "enum": ["auto", "stack_trace", "test_output", "build_log", "generic", "diff"],
                     "default": "auto",
+                },
+                "keep_patterns": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional regex patterns whose matching lines should be preserved if possible.",
                 },
             },
             "required": ["text"],
@@ -2963,6 +3784,7 @@ TOOLS = [
                 "group_by": {"type": "string", "description": "Compatibility grouping for summary mode: tool or day."},
                 "format": {"type": "string", "description": "Export mode values: jsonl, summary_markdown, patterns_markdown, all."},
                 "output_path": {"type": "string", "description": "Optional export path or directory for format=all."},
+                "promote": {"type": "boolean", "description": "Patterns mode: append memory-worthy suggestions to state/thrift/mnemo_handoff.jsonl for manual Mnemo review."},
                 "action": {"type": "string", "description": "Maintenance mode action: prune."},
                 "dry_run": {"type": "boolean", "description": "Maintenance prune uses dry-run by default."},
                 "include_archive": {"type": "boolean", "description": "JSONL backend only: include archive rows when true."},
@@ -3004,7 +3826,7 @@ GATEWAY_TOOL = {
     "title": "Thrift Context-Economy Gateway",
     "description": (
         "Thrift context-economy gateway. Use action with params to call: "
-        "workspace_info, find_files, grep_text, rank_files, file_window, compress_log, "
+        "workspace_info, find_files, grep_text, rank_files, plan_context, file_window, compress_log, "
         "count_tokens, classify_task, cost_report, or economy_salience_check. "
         "This gateway keeps all Thrift functionality available through one Copilot-visible MCP tool."
     ),
@@ -3046,6 +3868,7 @@ def copilot_safe_tools(profile: str | None = None) -> list[dict[str, Any]]:
 HANDLERS = {
     "count_tokens": count_tokens,
     "rank_files": rank_files,
+    "plan_context": plan_context,
     "find_files": find_files,
     "grep_text": grep_text,
     "file_window": file_window,
@@ -3106,15 +3929,16 @@ def handle_request(message: dict[str, Any]) -> None:
 
     if method == "initialize":
         requested = params.get("protocolVersion") if isinstance(params, dict) else None
+        version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
         ok(
             request_id,
             {
-                "protocolVersion": requested or PROTOCOL_VERSION,
+                "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "title": SERVER_TITLE, "version": SERVER_VERSION},
                 "instructions": (
                     "Use the thrift gateway tool with action and params. Supported actions: "
-                    "workspace_info, find_files, grep_text, rank_files, file_window, compress_log, "
+                    "workspace_info, find_files, grep_text, rank_files, plan_context, file_window, compress_log, "
                     "count_tokens, classify_task, cost_report, and economy_salience_check. "
                     "Examples: thrift action=count_tokens params={files:[...]}; thrift action=file_window "
                     "params={path, line or symbol}. Use find_files/grep_text/rank_files or workspace_info before many reads; "
@@ -3151,12 +3975,17 @@ def handle_request(message: dict[str, Any]) -> None:
         ok(request_id, result)
         return
 
+    if method == "ping":
+        ok(request_id, {})
+        return
+
     rpc_error(request_id, -32601, f"Method not found: {method}")
 
 
 def main() -> int:
     global _SHOULD_EXIT
     _SHOULD_EXIT = False
+    startup_maintenance()
     for line in sys.stdin:
         line = line.strip()
         if not line:

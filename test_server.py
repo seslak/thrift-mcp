@@ -29,12 +29,17 @@ ENV_KEYS = [
     "THRIFT_DEFAULT_PROFILE",
     "THRIFT_SESSION_HOURS",
     "THRIFT_WORKSPACE_TTL_SECONDS",
+    "THRIFT_FILE_WINDOW_DECAY_SECONDS",
     "THRIFT_MAX_FILES_SCANNED",
     "THRIFT_MAX_TOTAL_BYTES",
     "THRIFT_MAX_FILE_BYTES",
     "THRIFT_RETENTION_DAYS",
     "THRIFT_MAX_EVENTS",
+    "THRIFT_RESPECT_GITIGNORE",
+    "THRIFT_FILE_INDEX",
     "THRIFT_MCP_PROFILE",
+    "THRIFT_SESSION_ID",
+    "AGENT_SUITE_SESSION_ID",
     "AGENT_SALIENCE_HOME",
 ]
 
@@ -73,6 +78,10 @@ class ThriftTestCase(unittest.TestCase):
         server._FILE_WINDOW_HISTORY.clear()
         if hasattr(server, "SQLITE_BOOTSTRAP_CACHE"):
             server.SQLITE_BOOTSTRAP_CACHE.clear()
+        if hasattr(server, "_SQLITE_SCHEMA_READY"):
+            server._SQLITE_SCHEMA_READY.clear()
+        if hasattr(server, "_GITIGNORE_CACHE"):
+            server._GITIGNORE_CACHE.clear()
 
     def tearDown(self) -> None:
         for key, value in self._old_env.items():
@@ -85,6 +94,10 @@ class ThriftTestCase(unittest.TestCase):
         server._FILE_WINDOW_HISTORY.clear()
         if hasattr(server, "SQLITE_BOOTSTRAP_CACHE"):
             server.SQLITE_BOOTSTRAP_CACHE.clear()
+        if hasattr(server, "_SQLITE_SCHEMA_READY"):
+            server._SQLITE_SCHEMA_READY.clear()
+        if hasattr(server, "_GITIGNORE_CACHE"):
+            server._GITIGNORE_CACHE.clear()
         self.tmp.cleanup()
 
     def write(self, rel: str, text: str) -> Path:
@@ -440,6 +453,25 @@ class DirectSearchTests(ThriftTestCase):
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0]["file"], "src/lib.txt")
 
+    def test_grep_text_skips_symlink_file_escape(self) -> None:
+        outside = self.root / "outside_secret.txt"
+        outside.write_text("needle\n", encoding="utf-8")
+        link = self.workspace / "secret_link.txt"
+        try:
+            link.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not available")
+        result = server.grep_text({"query": "needle"})
+        self.assertEqual(result["structuredContent"]["matches_count"], 0)
+        self.assertTrue(any("skipped symlink escapes: 1" in warning for warning in result["structuredContent"]["warnings"]))
+
+    def test_grep_text_truncates_extreme_lines(self) -> None:
+        self.write("long.txt", "needle " + ("x" * 25050) + "\n")
+        result = server.grep_text({"query": "needle", "regex": True})
+        match = result["structuredContent"]["matches"][0]
+        self.assertTrue(match["text_truncated"])
+        self.assertLessEqual(len(match["text"]), 2000)
+
     def test_find_files_substring_search(self) -> None:
         self.write("src/server.py", "x\n")
         self.write("docs/notes.md", "x\n")
@@ -478,6 +510,28 @@ class DirectSearchTests(ThriftTestCase):
         result = server.find_files({"pattern": "module", "include_dirs": True})
         self.assertIn("src/module", result["structuredContent"]["matches"])
 
+    def test_find_files_include_hidden_finds_github_workflows(self) -> None:
+        self.write(".github/workflows/ci.yml", "name: ci\n")
+        hidden_off = server.find_files({"pattern": "workflows"})
+        hidden_on = server.find_files({"pattern": "workflows", "include_hidden": True})
+        self.assertEqual(hidden_off["structuredContent"]["results_count"], 0)
+        self.assertIn(".github/workflows/ci.yml", hidden_on["structuredContent"]["matches"])
+
+    def test_grep_text_include_hidden_searches_dotfiles(self) -> None:
+        self.write(".env", "API_KEY=needle\n")
+        hidden_off = server.grep_text({"query": "needle"})
+        hidden_on = server.grep_text({"query": "needle", "include_hidden": True})
+        self.assertEqual(hidden_off["structuredContent"]["matches_count"], 0)
+        self.assertEqual(hidden_on["structuredContent"]["matches"][0]["file"], ".env")
+
+    def test_find_files_respects_gitignore(self) -> None:
+        self.write(".gitignore", "*.log\n")
+        self.write("keep.txt", "x\n")
+        self.write("debug.log", "x\n")
+        result = server.find_files({"pattern": "debug"})
+        self.assertEqual(result["structuredContent"]["results_count"], 0)
+        self.assertTrue(any("gitignored entries skipped" in warning for warning in result["structuredContent"]["warnings"]))
+
 
 class FileWindowTests(ThriftTestCase):
     def local_agent_salience_home(self) -> Path:
@@ -501,6 +555,41 @@ class FileWindowTests(ThriftTestCase):
         self.assertEqual(structured["start_line"], 1)
         self.assertIn(server.DEFAULT_LINE_WARNING, structured["warnings"])
 
+    def test_file_window_out_of_range_start_warns_and_clamps(self) -> None:
+        self.write("README.md", "one\ntwo\nthree\n")
+        result = server.file_window({"path": "README.md", "start_line": 99, "num_lines": 10})
+        structured = result["structuredContent"]
+        self.assertEqual(structured["start_line"], 3)
+        self.assertEqual(structured["end_line"], 3)
+        self.assertTrue(any("clamped to 1..3" in warning for warning in structured["warnings"]))
+
+    def test_file_window_repeat_counter_decays(self) -> None:
+        self.write("README.md", "one\ntwo\nthree\n")
+        os.environ["THRIFT_FILE_WINDOW_DECAY_SECONDS"] = "0"
+        with mock.patch("server.time.monotonic", side_effect=[0, 1, 2, 3, 4, 5]):
+            for _ in range(5):
+                result = server.file_window({"path": "README.md", "line": 1})
+                self.assertFalse(any("Repeated file_window" in warning for warning in result["structuredContent"]["warnings"]))
+            result = server.file_window({"path": "README.md", "line": 1})
+        self.assertFalse(any("Repeated file_window" in warning for warning in result["structuredContent"]["warnings"]))
+
+    def test_file_window_whole_symbol_python_span(self) -> None:
+        self.write(
+            "src/auth.py",
+            "@decorator\n"
+            "def authenticate(user):\n"
+            "    if user:\n"
+            "        return True\n"
+            "\n"
+            "def other():\n"
+            "    return False\n",
+        )
+        result = server.file_window({"path": "src/auth.py", "symbol": "authenticate", "whole_symbol": True})
+        structured = result["structuredContent"]
+        self.assertEqual(structured["start_line"], 1)
+        self.assertEqual(structured["end_line"], 4)
+        self.assertEqual(structured["symbol_match"], "definition")
+
     def test_file_window_by_line(self) -> None:
         self.write("a.py", "\n".join(f"line {i}" for i in range(1, 11)))
         result = server.file_window({"path": "a.py", "line": 5, "radius": 2})
@@ -514,6 +603,37 @@ class FileWindowTests(ThriftTestCase):
         self.assertFalse(result["isError"])
         self.assertEqual(structured["target_line"], 1)
         self.assertNotIn(server.DEFAULT_LINE_WARNING, structured["warnings"])
+
+
+    def test_file_window_by_start_end_range(self) -> None:
+        self.write("a.py", "\n".join(f"line {i}" for i in range(1, 11)))
+        result = server.file_window({"path": "a.py", "start_line": 3, "end_line": 5})
+        structured = result["structuredContent"]
+        self.assertFalse(result["isError"])
+        self.assertEqual(structured["start_line"], 3)
+        self.assertEqual(structured["end_line"], 5)
+        self.assertEqual(structured["target_line"], 3)
+        self.assertIn("3:  line 3", structured["content"])
+        self.assertIn("5:  line 5", structured["content"])
+        self.assertNotIn(server.DEFAULT_LINE_WARNING, structured["warnings"])
+
+    def test_file_window_by_start_num_lines_range(self) -> None:
+        self.write("a.py", "\n".join(f"line {i}" for i in range(1, 11)))
+        result = server.file_window({"path": "a.py", "start_line": 4, "num_lines": 3})
+        structured = result["structuredContent"]
+        self.assertFalse(result["isError"])
+        self.assertEqual(structured["start_line"], 4)
+        self.assertEqual(structured["end_line"], 6)
+        self.assertIn("4:  line 4", structured["content"])
+        self.assertIn("6:  line 6", structured["content"])
+
+    def test_file_window_range_requires_start_line(self) -> None:
+        self.write("a.py", "one\ntwo\n")
+        self.assertTrue(server.file_window({"path": "a.py", "end_line": 2})["isError"])
+
+    def test_file_window_rejects_reversed_range(self) -> None:
+        self.write("a.py", "one\ntwo\n")
+        self.assertTrue(server.file_window({"path": "a.py", "start_line": 2, "end_line": 1})["isError"])
 
     def test_file_window_by_symbol(self) -> None:
         self.write("a.py", "one\nneedle_here = 1\nthree\n")
@@ -642,6 +762,51 @@ class CompressLogTests(ThriftTestCase):
         self.assertLessEqual(result["structuredContent"]["compressed_est_tokens"], 60)
         self.assertIn("elided to fit budget", result["structuredContent"]["compressed"])
 
+    def test_final_trim_no_marker_when_nothing_elided(self) -> None:
+        trimmed = server.final_trim(["a", "b"], 100, "balanced")
+        self.assertEqual(trimmed, ["a", "b"])
+
+    def test_final_trim_returns_marker_when_no_line_fits(self) -> None:
+        lines = [f"line {idx} " + ("x" * 500) for idx in range(3)]
+        trimmed = server.final_trim(lines, 50, "balanced")
+        self.assertEqual(len(trimmed), 1)
+        self.assertIn("elided to fit budget", trimmed[0])
+
+    def test_detect_strategy_diff(self) -> None:
+        self.assertEqual(server.detect_strategy("diff --git a/a.py b/a.py\n@@ -1 +1 @@\n-a\n+b\n"), "diff")
+
+    def test_compress_diff_keeps_hunks_drops_context(self) -> None:
+        text = (
+            "diff --git a/a.py b/a.py\n"
+            "index 111..222 100644\n"
+            "--- a/a.py\n"
+            "+++ b/a.py\n"
+            "@@ -1,5 +1,5 @@\n"
+            " far_before\n"
+            " context\n"
+            "-old\n"
+            "+new\n"
+            " trailing\n"
+            " far_after\n"
+        )
+        result = server.compress_log({"text": text, "strategy": "diff"})
+        compressed = result["structuredContent"]["compressed"]
+        self.assertIn("@@ -1,5 +1,5 @@", compressed)
+        self.assertIn("-old", compressed)
+        self.assertIn("+new", compressed)
+        self.assertNotIn(" far_after", compressed)
+
+    def test_compress_log_keep_patterns_preserves_matching_lines(self) -> None:
+        text = "[INFO] keep me\n[INFO] skip me\n[WARN] keep warn\n"
+        result = server.compress_log({"text": text, "strategy": "build_log", "keep_patterns": ["keep me"]})
+        compressed = result["structuredContent"]["compressed"]
+        self.assertIn("[INFO] keep me", compressed)
+
+    def test_compress_log_invalid_keep_pattern_errors(self) -> None:
+        result = server.compress_log({"text": "x\n", "keep_patterns": ["["]})
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["structuredContent"]["error"], "invalid_regex")
+
     def test_compress_reports_ratio(self) -> None:
         result = server.compress_log({"text": "same\nsame\n", "strategy": "generic"})
         self.assertIn("ratio", result["structuredContent"])
@@ -705,6 +870,45 @@ class CostReportTests(ThriftTestCase):
         result = server.cost_report({"since": "all", "include_archive": True})
         self.assertEqual(result["structuredContent"]["total_est_tokens"], 50)
 
+    def test_cost_report_export_rejects_external_output_path(self) -> None:
+        self.log_row(server.economy_log_path(), server.now_iso(), "count_tokens", 1)
+        outside = self.root / "outside"
+        outside.mkdir()
+        target = outside / "export.jsonl"
+        result = server.cost_report({"mode": "export", "format": "jsonl", "since": "all", "output_path": str(target)})
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["structuredContent"]["error"], "output_path_escapes_workspace")
+        self.assertFalse(target.exists())
+
+    def test_cost_report_export_rejects_parent_escape_output_path(self) -> None:
+        self.log_row(server.economy_log_path(), server.now_iso(), "count_tokens", 1)
+        result = server.cost_report({"mode": "export", "format": "all", "since": "all", "output_path": "../outside"})
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["structuredContent"]["error"], "output_path_escapes_workspace")
+
+    def test_cost_report_export_allows_external_with_override(self) -> None:
+        self.log_row(server.economy_log_path(), server.now_iso(), "count_tokens", 1)
+        outside = self.root / "outside"
+        outside.mkdir()
+        os.environ["THRIFT_ALLOW_EXTERNAL_ROOTS"] = "1"
+        result = server.cost_report({"mode": "export", "format": "jsonl", "since": "all", "output_path": str(outside / "export.jsonl")})
+        self.assertFalse(result["isError"])
+        self.assertTrue((outside / "export.jsonl").exists())
+
+    def test_cost_report_export_relative_output_path_inside_workspace(self) -> None:
+        self.log_row(server.economy_log_path(), server.now_iso(), "count_tokens", 1)
+        result = server.cost_report({"mode": "export", "format": "all", "since": "all", "output_path": "exports/custom"})
+        self.assertFalse(result["isError"])
+        written = result["structuredContent"]["written"]
+        self.assertTrue(Path(written["jsonl"]).is_file())
+        self.assertTrue(str(Path(written["jsonl"]).resolve()).startswith(str(self.workspace.resolve())))
+
+    def test_bad_session_hours_env_falls_back_to_default(self) -> None:
+        self.log_row(server.economy_log_path(), server.now_iso(), "count_tokens", 1)
+        os.environ["THRIFT_SESSION_HOURS"] = "abc"
+        result = server.cost_report({"since": "session"})
+        self.assertFalse(result["isError"])
+
 
 class EconomySalienceTests(ThriftTestCase):
     def local_agent_salience_home(self) -> Path:
@@ -763,6 +967,24 @@ class WorkspaceInfoTests(ThriftTestCase):
         second = server.workspace_info({})
         self.assertFalse(first["structuredContent"]["cache_hit"])
         self.assertTrue(second["structuredContent"]["cache_hit"])
+
+    def test_workspace_info_skips_symlink_file_escape(self) -> None:
+        outside = self.root / "outside_secret.txt"
+        outside.write_text("secret bytes\n", encoding="utf-8")
+        link = self.workspace / "secret_link.txt"
+        try:
+            link.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not available")
+        result = server.workspace_info({})
+        self.assertEqual(result["structuredContent"]["total_files"], 0)
+        self.assertTrue(any("skipped symlink escapes: 1" in warning for warning in result["structuredContent"]["warnings"]))
+
+    def test_bad_ttl_env_falls_back_to_default(self) -> None:
+        self.write("src/a.py", "x")
+        os.environ["THRIFT_WORKSPACE_TTL_SECONDS"] = "abc"
+        result = server.workspace_info({})
+        self.assertFalse(result["isError"])
 
     def test_workspace_info_skips_dot_and_skip_dirs(self) -> None:
         self.write("node_modules/a.py", "x")
@@ -838,6 +1060,45 @@ class SchemaCompatibilityTests(ThriftTestCase):
             self._assert_no_type_arrays(tool.get("inputSchema", {}))
 
 
+class PlanContextTests(ThriftTestCase):
+    def test_plan_context_requires_task_and_budget(self) -> None:
+        self.assertTrue(server.plan_context({})["isError"])
+        self.assertTrue(server.plan_context({"task": "auth"})["isError"])
+
+    def test_plan_context_orders_by_score_and_respects_budget(self) -> None:
+        self.write("src/auth.py", "authenticate user auth\n")
+        self.write("src/cache.py", "cache only\n")
+        result = server.plan_context({"task": "auth", "budget_tokens": 200})
+        self.assertFalse(result["isError"])
+        structured = result["structuredContent"]
+        self.assertEqual(structured["plan"][0]["path"], "src/auth.py")
+        self.assertLessEqual(structured["total_planned_tokens"], 200)
+
+    def test_plan_context_large_file_gets_window_mode(self) -> None:
+        self.write("src/large.py", ("auth line\n" * 5000))
+        result = server.plan_context({"task": "auth", "budget_tokens": 2500})
+        self.assertFalse(result["isError"])
+        self.assertEqual(result["structuredContent"]["plan"][0]["read"]["mode"], "window")
+
+    def test_plan_context_empty_workspace_recommends(self) -> None:
+        result = server.plan_context({"task": "auth", "budget_tokens": 500})
+        self.assertFalse(result["isError"])
+        self.assertTrue(result["structuredContent"]["recommendations"])
+
+    def test_rank_files_skips_symlink_file_escape(self) -> None:
+        outside = self.root / "outside_secret.py"
+        outside.write_text("auth\n", encoding="utf-8")
+        link = self.workspace / "secret_link.py"
+        try:
+            link.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not available")
+        result = server.rank_files({"task": "auth"})
+        self.assertFalse(result["isError"])
+        self.assertEqual(result["structuredContent"]["ranked"], [])
+        self.assertTrue(any("skipped symlink escapes: 1" in warning for warning in result["structuredContent"]["warnings"]))
+
+
 class GatewayExposureTests(ThriftTestCase):
     def test_public_surface_exposes_only_gateway_tool(self):
         names = [tool["name"] for tool in server.exposed_tools()]
@@ -862,6 +1123,15 @@ class GatewayExposureTests(ThriftTestCase):
         structured = result["structuredContent"]
         self.assertEqual(structured["error"], "unknown_action")
         self.assertIn("count_tokens", structured["details"]["available_actions"])
+
+    def test_gateway_dispatches_plan_context(self):
+        self.write("src/auth.py", "auth\n")
+        action, _params, result = server.thrift_gateway(
+            {"action": "plan_context", "params": {"task": "auth", "budget_tokens": 500}}
+        )
+        self.assertEqual(action, "plan_context")
+        self.assertFalse(result["isError"])
+        self.assertTrue(result["structuredContent"]["plan"])
 
 
 class PlumbingTests(ThriftTestCase):
@@ -935,6 +1205,49 @@ class PlumbingTests(ThriftTestCase):
                     pipe.close()
         self.assertEqual(response["error"]["code"], -32601)
 
+    def test_ping_returns_empty_result(self) -> None:
+        env = dict(os.environ)
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(server.__file__).resolve())],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            response = self.rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+            self.rpc(proc, {"jsonrpc": "2.0", "id": 2, "method": "shutdown"})
+        finally:
+            proc.wait(timeout=5)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        self.assertEqual(response["result"], {})
+
+    def test_initialize_unknown_protocol_version_returns_server_version(self) -> None:
+        env = dict(os.environ)
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(server.__file__).resolve())],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            init = self.rpc(
+                proc,
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "1900-01-01"}},
+            )
+            self.rpc(proc, {"jsonrpc": "2.0", "id": 2, "method": "shutdown"})
+        finally:
+            proc.wait(timeout=5)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        self.assertEqual(init["result"]["protocolVersion"], server.PROTOCOL_VERSION)
+
     def test_economy_log_disabled_via_env_var(self) -> None:
         os.environ["THRIFT_LOG_CALLS"] = "0"
         server.append_economy_log("count_tokens", {}, 1)
@@ -1007,6 +1320,22 @@ class SqliteTelemetryTests(ThriftTestCase):
             conn.close()
         self.assertIn("economy_events", names)
         self.assertIn("meta", names)
+
+    def test_append_economy_log_returns_event_with_hash_and_matching_sqlite_row(self) -> None:
+        result = server.HANDLERS["count_tokens"]({"text": "hello sqlite"})
+        est_tokens, details = server.tool_log_metadata("count_tokens", {"text": "hello sqlite"}, result)
+        event = server.append_economy_log("count_tokens", {"text": "hello sqlite"}, est_tokens, details)
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertTrue(event["id"])
+        self.assertTrue(event["content_hash"])
+        conn = sqlite3.connect(str(self.sqlite_file))
+        try:
+            row = conn.execute("SELECT id, content_hash FROM economy_events WHERE id = ?", (event["id"],)).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(str(row[1]), str(event["content_hash"]))
 
     def test_legacy_jsonl_import_into_sqlite(self) -> None:
         self.write_log_rows(
@@ -1096,30 +1425,98 @@ class SqliteTelemetryTests(ThriftTestCase):
         self.assertIn("prunable_count", payload)
         self.assertEqual(payload["deleted_count"], 0)
 
+    def test_auto_prune_on_startup_respects_retention(self) -> None:
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with server._sqlite_session() as conn:
+            server._sqlite_ensure_schema_once(conn)
+            conn.execute(
+                """
+                INSERT INTO economy_events(
+                    id, ts, run_id, session_id, tool, target, path, args_json, profile,
+                    est_tokens, chars, result_size, cache_hit, success, error,
+                    warnings_json, details_json, content_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "old-event",
+                    old_ts,
+                    "",
+                    "sess_test",
+                    "count_tokens",
+                    "",
+                    "",
+                    "{}",
+                    "balanced",
+                    1,
+                    0,
+                    0,
+                    0,
+                    1,
+                    "",
+                    "[]",
+                    "{}",
+                    "",
+                ),
+            )
+        os.environ["THRIFT_RETENTION_DAYS"] = "1"
+        server.startup_maintenance()
+        rows = server.read_economy_rows()
+        self.assertFalse(any(row["id"] == "old-event" for row in rows))
 
+    def test_events_get_auto_session_id_when_env_unset(self) -> None:
+        self.log_tool_call("count_tokens", {"text": "auto session"})
+        rows = server.read_economy_rows()
+        self.assertTrue(rows[-1]["session_id"].startswith("sess_"))
 
-class FileWindowRangeTests(unittest.TestCase):
-    def test_file_window_explicit_range(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            old_root = os.environ.get("THRIFT_WORKSPACE_ROOT")
-            os.environ["THRIFT_WORKSPACE_ROOT"] = str(root)
-            try:
-                sample = root / "sample.txt"
-                sample.write_text("\n".join(f"line {i}" for i in range(1, 11)), encoding="utf-8")
-                result = server.file_window({"path": "sample.txt", "start_line": 3, "end_line": 5})
-                structured = result.get("structuredContent", {})
-                self.assertFalse(result.get("isError"))
-                self.assertEqual(structured.get("start_line"), 3)
-                self.assertEqual(structured.get("end_line"), 5)
-                self.assertIn("3:  line 3", structured.get("content", ""))
-                self.assertIn("5:  line 5", structured.get("content", ""))
-                self.assertNotIn("1:  line 1", structured.get("content", ""))
-            finally:
-                if old_root is None:
-                    os.environ.pop("THRIFT_WORKSPACE_ROOT", None)
-                else:
-                    os.environ["THRIFT_WORKSPACE_ROOT"] = old_root
+    def test_agent_suite_session_id_is_used_when_thrift_session_id_missing(self) -> None:
+        os.environ["AGENT_SUITE_SESSION_ID"] = "suite-123"
+        self.log_tool_call("count_tokens", {"text": "suite session"})
+        rows = server.read_economy_rows()
+        self.assertEqual(rows[-1]["session_id"], "suite-123")
+
+    def test_thrift_session_id_wins_over_agent_suite_session_id(self) -> None:
+        os.environ["AGENT_SUITE_SESSION_ID"] = "suite-123"
+        os.environ["THRIFT_SESSION_ID"] = "thrift-456"
+        self.log_tool_call("count_tokens", {"text": "explicit thrift session"})
+        rows = server.read_economy_rows()
+        self.assertEqual(rows[-1]["session_id"], "thrift-456")
+
+    def test_explicit_args_session_id_wins_over_environment(self) -> None:
+        os.environ["AGENT_SUITE_SESSION_ID"] = "suite-123"
+        os.environ["THRIFT_SESSION_ID"] = "thrift-456"
+        self.log_tool_call("count_tokens", {"text": "explicit arg session", "session_id": "arg-789"})
+        rows = server.read_economy_rows()
+        self.assertEqual(rows[-1]["session_id"], "arg-789")
+
+    def test_append_economy_log_returns_none_when_sqlite_persist_fails_without_mirror(self) -> None:
+        with mock.patch("server._sqlite_session", side_effect=RuntimeError("sqlite down")):
+            event = server.append_economy_log("count_tokens", {}, 1)
+        self.assertIsNone(event)
+
+    def test_patterns_promote_writes_handoff_rows(self) -> None:
+        self.write("src/a.py", "\n".join(f"line {i}" for i in range(1, 20)))
+        for _ in range(6):
+            self.log_tool_call("file_window", {"path": "src/a.py", "line": 1, "radius": 1})
+        result = server.cost_report({"mode": "patterns", "since": "all", "promote": True})
+        self.assertFalse(result["isError"])
+        handoff = Path(result["structuredContent"]["handoff_path"])
+        self.assertTrue(handoff.exists())
+        rows = self.read_rows(handoff)
+        self.assertGreaterEqual(result["structuredContent"]["promoted_count"], 1)
+        self.assertTrue(all("text_hash" in row for row in rows))
+
+    def test_patterns_promote_dedupes_by_text_hash(self) -> None:
+        self.write("src/a.py", "\n".join(f"line {i}" for i in range(1, 20)))
+        for _ in range(6):
+            self.log_tool_call("file_window", {"path": "src/a.py", "line": 1, "radius": 1})
+        first = server.cost_report({"mode": "patterns", "since": "all", "promote": True})
+        handoff = Path(first["structuredContent"]["handoff_path"])
+        first_rows = self.read_rows(handoff)
+        second = server.cost_report({"mode": "patterns", "since": "all", "promote": True})
+        second_rows = self.read_rows(handoff)
+        self.assertGreaterEqual(second["structuredContent"]["skipped_duplicates"], 1)
+        self.assertEqual(len(first_rows), len(second_rows))
+
 
 if __name__ == "__main__":
     unittest.main()

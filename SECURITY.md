@@ -12,8 +12,9 @@ Please report security issues privately through the repository owner/contact cha
 
 ## Security notes
 
-- Treat `thrift.sqlite`, JSONL mirrors, and exported reports as private local artifacts.
-- Telemetry can contain task text, file paths, code snippets from bounded reads, and compressed logs.
-- Thrift rejects path escapes outside `THRIFT_WORKSPACE_ROOT` by default.
+- Treat `thrift.sqlite`, JSONL mirrors, `mnemo_handoff.jsonl`, and exported reports as private local artifacts.
+- Telemetry can contain task text, file paths, code snippets from bounded reads, compressed logs, workspace summaries, and local token estimates.
+- Thrift rejects path escapes outside `THRIFT_WORKSPACE_ROOT` by default, including `..`, absolute external paths, and symlink escapes.
 - External root scans require explicit opt-in through `THRIFT_ALLOW_EXTERNAL_ROOTS`.
+- Root `.gitignore` rules are respected by discovery/search/ranking by default.
 - Thrift does not execute code or shell commands.

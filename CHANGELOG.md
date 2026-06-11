@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.8.2
+
+### Changed
+
+- C3/D1/D4/D6: thrift telemetry now falls back to `AGENT_SUITE_SESSION_ID`, sets an explicit SQLite busy timeout, derives deterministic ids for legacy id-less rows, and invalidates `.gitignore` cache entries on `(mtime, size)` changes.
+
+### Fixed
+
+- A6: `append_economy_log(...)` no longer returns a `content_hash` for events that failed to persist to SQLite when JSONL mirroring is disabled.
+
+## 0.8.1
+
+### Added
+
+- `append_economy_log(...)` now returns the written telemetry event, including `id` and `content_hash`, for additive middleware integrations.
+
+## 0.8.0
+
+### Added
+
+- Added `plan_context` for token-budgeted context read planning.
+- Added diff-aware `compress_log(strategy="diff")` and `keep_patterns`.
+- Added opt-in Mnemo handoff promotion from `cost_report(mode="patterns", promote=true)`.
+
+### Changed
+
+- Added startup SQLite pruning when retention controls are configured.
+- Added auto-generated session ids when `THRIFT_SESSION_ID` is unset.
+- Added root `.gitignore` support, `include_hidden`, definition-aware symbol lookup, `whole_symbol`, and SQLite-backed file indexing for ranking.
+
+### Fixed
+
+- `initialize` now negotiates only supported protocol versions.
+- Added MCP `ping` support.
+- Hardened file-window clamp warnings, regex line guards, repeated-window decay, and large-input handling.
+
 ## 0.6.1
 
 ### Fixed

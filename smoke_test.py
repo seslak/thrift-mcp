@@ -71,17 +71,24 @@ def main() -> int:
             found = call_tool(proc, 4, "find_files", {"pattern": "auth"})
             grepped = call_tool(proc, 5, "grep_text", {"query": "authenticate"})
             ranked = call_tool(proc, 6, "rank_files", {"task": "auth middleware", "budget_tokens": 1000})
-            window = call_tool(proc, 7, "file_window", {"path": "auth.py", "symbol": "authenticate", "radius": 1})
+            planned = call_tool(proc, 7, "plan_context", {"task": "auth middleware", "budget_tokens": 1000})
+            window = call_tool(proc, 8, "file_window", {"path": "auth.py", "symbol": "authenticate", "radius": 1})
             compressed = call_tool(
                 proc,
-                8,
+                9,
                 "compress_log",
                 {"text": "FAIL test_auth\n    assertion details\nPASS test_other\n", "strategy": "auto"},
             )
-            classified = call_tool(proc, 9, "classify_task", {"text": "rename a variable"})
-            workspace_info = call_tool(proc, 10, "workspace_info", {})
-            report = call_tool(proc, 11, "cost_report", {"since": "all"})
-            shutdown = rpc(proc, {"jsonrpc": "2.0", "id": 12, "method": "shutdown"})
+            diffed = call_tool(
+                proc,
+                10,
+                "compress_log",
+                {"text": "diff --git a/auth.py b/auth.py\n@@ -1 +1 @@\n-return False\n+return bool(user)\n", "strategy": "diff"},
+            )
+            classified = call_tool(proc, 11, "classify_task", {"text": "rename a variable"})
+            workspace_info = call_tool(proc, 12, "workspace_info", {})
+            report = call_tool(proc, 13, "cost_report", {"since": "all"})
+            shutdown = rpc(proc, {"jsonrpc": "2.0", "id": 14, "method": "shutdown"})
         finally:
             try:
                 proc.wait(timeout=5)
@@ -95,10 +102,12 @@ def main() -> int:
     assert found["result"]["structuredContent"]["results_count"] >= 1
     assert grepped["result"]["structuredContent"]["matches_count"] >= 1
     assert ranked["result"]["structuredContent"]["ranked"]
+    assert planned["result"]["structuredContent"]["plan"]
     assert window["result"]["structuredContent"]["target_line"] == 1
     assert compressed["result"]["structuredContent"]["compressed_est_tokens"] > 0
+    assert diffed["result"]["structuredContent"]["strategy_used"] == "diff"
     assert classified["result"]["structuredContent"]["complexity"] == "low"
-    assert report["result"]["structuredContent"]["total_calls"] >= 8
+    assert report["result"]["structuredContent"]["total_calls"] >= 10
     assert workspace_info["result"]["structuredContent"]["total_files"] >= 2
     assert shutdown["result"] == {}
     print("OK: thrift MCP server smoke test passed")
